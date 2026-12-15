@@ -57,6 +57,7 @@ from .genesis_whisper_server_lid import (
     SOURCE_FALLBACK,
     LanguageDecision,
     configured_lid_model,
+    decide_from_transcription,
     decide_item_languages,
     decide_transcript_items,
     detect_windows,
@@ -550,7 +551,7 @@ def _language_settings(language_override: str | None) -> tuple[str, str]:
 
 
 def _static_language_decision(language_override: str | None) -> LanguageDecision:
-    """The language of a request that runs no detection: explicit, Whisper's own "auto", or the de fallback."""
+    """The language of a request that runs no detection: explicit, or the model's own "auto"."""
 
     model_id, language = _language_settings(language_override)
     applied = get_effective_transcription_language(model_id, language)
@@ -568,10 +569,10 @@ async def _transcribe_audio(
 ) -> tuple[str, int, int, str, LanguageDecision]:
     """(text, transcription ms, ASR items, served model, language decision).
 
-    With Cohere and an effective "auto" the language is detected per ASR item before any job is submitted, so
-    "auto" never reaches the engine: one item (up to WHOLE_AUDIO_MAX_S) gets one decision; a long file is
-    detected per Silero speech piece in one batched pass, cut into superchunks that never mix two languages and
-    submitted as one job per language (decide_transcript_items).
+    With Cohere 2.0 and an effective "auto" one item (up to WHOLE_AUDIO_MAX_S) gets its language label from the
+    transcription itself (decide_from_transcription; a separate pass only when that carries no logits); a long file is detected per Silero speech piece in one
+    batched pass and cut into superchunks that never mix two languages (decide_transcript_items). The detected
+    languages are the labels; the text is decoded with the model's own detection (submit_by_language).
     """
 
     processing_key = _request_processing_key(language_override)
@@ -580,23 +581,37 @@ async def _transcribe_audio(
     started = time.monotonic()
     detect = language_detection_applies(model_id, processing_key[3])
     decision: LanguageDecision | None = None
+    deferred = False
     if detect and uses_whole_audio_backend(model_id):
         # The language pieces decide where the superchunks are cut, so detection builds them itself.
-        segments, decision = await decide_transcript_items(request.app.state.local_gpu_lock, audio)
+        # A single item (up to WHOLE_AUDIO_MAX_S) comes back without a decision: its label is read from the
+        # transcription below instead of a separate detection pass.
+        segments, decision = await decide_transcript_items(
+            request.app.state.local_gpu_lock, audio, defer_single_item=True
+        )
+        deferred = decision is None
     elif uses_whole_audio_backend(model_id):
         # Cohere accepts whole recordings, but a long one must still reach the
         # scheduler as chunks so live requests can run between them.
         segments = await asyncio.to_thread(split_audio_into_superchunks, audio)
     else:
         segments = await asyncio.to_thread(split_audio_for_whisper, audio)
-    if decision is None:
+    if decision is None and not deferred:
         if detect and segments:
             decision = await decide_item_languages(request.app.state.local_gpu_lock, segments)
         else:
             decision = _static_language_decision(language_override)
     if not segments:
+        if decision is None:
+            decision = await decide_item_languages(request.app.state.local_gpu_lock, segments)
         return "", 0, 0, model_id, decision
-    results = await submit_by_language(batch_manager, segments, processing_key, decision.languages or None)
+    results = await submit_by_language(
+        batch_manager, segments, processing_key, (decision.languages or None) if decision else None
+    )
+    if decision is None:
+        decision = decide_from_transcription(segments, results)
+        if decision is None:
+            decision = await decide_item_languages(request.app.state.local_gpu_lock, segments)
     text = combine_transcription_chunks([result.text for result in results])
     model_id = served_model_id(results, model_id)
     transcription_ms = round((time.monotonic() - started) * 1000) - decision.duration_ms
@@ -813,7 +828,11 @@ async def _detect_speaker_languages(
                 for index, items in per_turn.items()
             }
         except Exception as exc:
-            print(f"[WARNUNG-LID] Sprecher-Spracherkennung fehlgeschlagen, nutze '{COHERE_FALLBACK_LANGUAGE}': {exc}", file=sys.stderr)
+            print(
+                f"[WARNUNG-LID] Sprecher-Spracherkennung fehlgeschlagen, Sprach-Labels fallen auf "
+                f"'{COHERE_FALLBACK_LANGUAGE}' zurueck: {exc}",
+                file=sys.stderr,
+            )
             warnings.append(unavailable_warning(str(exc)))
             results = {label: None for label in labels}
             turn_results = {}
@@ -905,7 +924,8 @@ async def _transcribe_turns(
             chunk_languages.extend([speaker_languages.for_turn(turn)] * len(chunks))
     started = time.monotonic()
     batch_manager = request.app.state.whisper_batch_manager
-    # One job per language (the speaker's, or the turn's own where it overrode it); results come back in turn order.
+    # Every chunk carries its language (the speaker's, or the turn's own where it overrode it); submit_by_language
+    # decides whether that splits the job. Results come back in turn order.
     progress_name = _enter_asr_phase(request, len(prepared_chunks))
     batch_results = await submit_by_language(
         batch_manager, prepared_chunks, processing_key, chunk_languages, progress_name
@@ -967,7 +987,8 @@ async def _wxc_transcribe_segments(
     With detected languages and more than one of them among the gated turns
     (each turn in its speaker's language unless its own detection overrode
     it), the superchunks are cut at every language change so no chunk mixes
-    two languages, and every language is its own ASR job. The chunk list stays
+    two languages; the languages are labels, the request stays one ASR job
+    (submit_by_language). The chunk list stays
     in time order, so alignment, seams and speaker assignment see what they
     saw before. One language keeps exactly the chunking of before. A sentence
     reports the language of the chunk that owns its midpoint.
@@ -1301,7 +1322,7 @@ async def _process_diarization(
         refinement_diagnostics = refinement.diagnostics
 
     # Per-speaker language, decided once the speaker clouds are final and before
-    # any ASR: Cohere + an effective "auto" only. Everything else keeps its one
+    # any ASR: Cohere 2.0 + an effective "auto" only. Everything else keeps its one
     # explicit (or Whisper-detected) language for the whole file.
     # The gated/merged turns ASR will see are refined per turn in the same
     # detection pass (the speaker's language stays the prior).
@@ -1611,9 +1632,6 @@ def create_v2_capabilities_api(app: FastAPI) -> FastAPI:
         model_id = settings_snapshot["local_model"]
         configured_language = settings_snapshot["transcription_language"]
         detection = lid_status()
-        detection_enabled = settings_snapshot["cohere_language_detection"] is True
-        # "auto" stays "auto" for Cohere while detection is on and its model is not known to be broken.
-        detection_effective = detection_enabled and detection["error"] is None
         return {
             "schema_version": V2_SCHEMA_VERSION,
             "service": "asr",
@@ -1625,12 +1643,11 @@ def create_v2_capabilities_api(app: FastAPI) -> FastAPI:
             },
             "language": {
                 "configured": configured_language,
-                "effective": get_effective_transcription_language(
-                    model_id, configured_language, detection=detection_effective
-                ),
+                "effective": get_effective_transcription_language(model_id, configured_language),
                 "applied": not uses_parakeet_backend(model_id),
+                # model is null while the configured ASR model is not Cohere 2.0: nothing detects languages then.
                 "detection": {
-                    "enabled": detection_enabled,
+                    "enabled": settings_snapshot["cohere_language_detection"] is True,
                     "model": detection["model"],
                     "loaded": detection["loaded"],
                 },

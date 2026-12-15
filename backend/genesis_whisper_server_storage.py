@@ -6,9 +6,7 @@ from typing import Any, Dict, Optional, Tuple
 from dotenv import load_dotenv
 
 from .genesis_whisper_server_globals import (
-    COHERE_MODEL_ID,
-    DEFAULT_LANGUAGE_DETECTION_MODEL,
-    LANGUAGE_DETECTION_MODEL_OPTIONS,
+    COHERE_V2_MODEL_ID,
     LOCAL_ASR_MODEL_MAP,
     LOG_FILE,
     LOGS_DIR,
@@ -17,6 +15,8 @@ from .genesis_whisper_server_globals import (
     SETTINGS_SEED_FILE,
     SUPPORTED_LANGUAGE_VALUES,
     SUPPORTED_MODEL_PRECISION_VALUES,
+    migrate_legacy_model_id,
+    uses_cohere_v2_backend,
 )
 
 
@@ -27,12 +27,13 @@ REDIMNET_MAX_BATCH_SIZE_VALUES = (1, 2, 4, 8)
 
 
 DEFAULT_SETTINGS: Dict[str, Any] = {
-    "local_model": COHERE_MODEL_ID,
+    "local_model": COHERE_V2_MODEL_ID,
     "local_gpu_device": "auto",
-    "local_model_precision": "fp16",
+    # bf16 measured faster than fp16 on Cohere 2.0 with the same text. It is the default of the default model only,
+    # see default_model_precision.
+    "local_model_precision": "bf16",
     "local_model_cache_path": ".\\models",
     "transcription_language": "auto",
-    "batch_wait_time_ms": 500,
     "batch_max_segments": 16,
     "batch_max_audio_seconds": 100.0,
     "scheduler_long_job_min_chunks": 5,
@@ -41,13 +42,14 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "cuda_memory_trim_after_batch": True,
     "cohere_cuda_graphs": True,
     "cohere_language_detection": True,
-    "language_detection_model": DEFAULT_LANGUAGE_DETECTION_MODEL,
     "redimnet_max_batch_size": 8,
     "debug_retain_history_audio": False,
     "huggingface_token": "",
     # Explicit seg-3.0 checkpoint for the diarization; empty = find it in the local HF cache. (The keys of the removed
-    # G3_DIA integration, diarization_engine / dia_server_base_url / dia_api_key, are not settings any more: an old
-    # settings file that still has them loads, normalize_settings drops them and the next save leaves them out.)
+    # G3_DIA integration, diarization_engine / dia_server_base_url / dia_api_key, language_detection_model of the
+    # removed Whisper language detector and batch_wait_time_ms of the removed batch wait are not settings any more:
+    # an old settings file, model profile or preset that still has them loads, normalize_settings drops them and the
+    # next save leaves them out.)
     "segmentation_model_path": "",
     # Live speaker turns in transcript mode; offered only while the seg-3.0 checkpoint is usable.
     "speaker_turns_enabled": True,
@@ -57,13 +59,12 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
 # Keys a preset may set: model choice, device, precision, batching, scheduler and VRAM behaviour. Machine-specific
 # values (local_model_cache_path), secrets (huggingface_token), the transcription language
 # and the debug audio switch stay out, so loading a preset never touches them. So does language detection
-# (cohere_language_detection, language_detection_model): it decides what "auto" means, not how much VRAM a tier
-# needs (the default detector is about 0.15 GB next to Cohere), and a preset must not switch it off silently.
+# (cohere_language_detection): it decides what "auto" means, not how much VRAM a tier needs (Cohere 2.0 detects with
+# its own weights), and a preset must not switch it off silently.
 PRESET_KEYS: Tuple[str, ...] = (
     "local_model",
     "local_gpu_device",
     "local_model_precision",
-    "batch_wait_time_ms",
     "batch_max_segments",
     "batch_max_audio_seconds",
     "scheduler_long_job_min_chunks",
@@ -83,7 +84,6 @@ MODEL_TUNED_KEYS: Tuple[str, ...] = tuple(
 # weights ignore the precision and the engine ignores the language.
 _COMMON_MODEL_FIELDS: Tuple[str, ...] = (
     "local_gpu_device",
-    "batch_wait_time_ms",
     "batch_max_segments",
     "batch_max_audio_seconds",
     "scheduler_long_job_min_chunks",
@@ -94,16 +94,8 @@ _COMMON_MODEL_FIELDS: Tuple[str, ...] = (
 )
 MODEL_SETTINGS_FIELDS: Dict[str, Tuple[str, ...]] = {
     "whisper": _COMMON_MODEL_FIELDS + ("local_model_precision", "transcription_language"),
-    "cohere_transcribe": _COMMON_MODEL_FIELDS
-    + (
-        "local_model_precision",
-        "transcription_language",
-        "cohere_cuda_graphs",
-        "cohere_language_detection",
-        "language_detection_model",
-    ),
-    # Cohere 2.0 is its own language detector (no detection model to choose); its CUDA graphs are the bucketed
-    # static-cache decoding of genesis_whisper_server_cohere_v2_graphs.
+    # Cohere 2.0 is its own language detector (no detection model to choose); its CUDA graphs are the decoder-step
+    # and encoder graphs of genesis_whisper_server_cohere_v2_graphs.
     "cohere_transcribe_v2": _COMMON_MODEL_FIELDS
     + (
         "local_model_precision",
@@ -120,6 +112,15 @@ SERVICE_SETTINGS_FIELDS: Tuple[str, ...] = (
     "speaker_turns_enabled",
     "debug_retain_history_audio",
 )
+
+
+def default_model_precision(model_id: str) -> str:
+    """The precision a model runs with when none is saved: bf16 for Cohere 2.0 (measured), fp16 for the others.
+
+    The bf16 measurement covers Cohere 2.0 only, so a Whisper model without a saved precision keeps fp16. Parakeet
+    ignores the value.
+    """
+    return DEFAULT_SETTINGS["local_model_precision"] if uses_cohere_v2_backend(model_id) else "fp16"
 
 
 def normalize_redimnet_max_batch_size(value: Any) -> int:
@@ -152,19 +153,26 @@ def with_model_profiles(settings: Dict[str, Any], *sources: Dict[str, Any]) -> D
 
 
 def _normalize_model_profiles(profiles: Any) -> Dict[str, Dict[str, Any]]:
-    """Known model ids only, each value checked exactly like a saved setting."""
+    """Known model ids only, each value checked exactly like a saved setting.
+
+    The profile of a removed model moves to its successor, unless the successor already has its own.
+    """
     if not isinstance(profiles, dict):
         return {}
     valid_models = set(LOCAL_ASR_MODEL_MAP.values())
     normalized: Dict[str, Dict[str, Any]] = {}
-    for model_id, values in profiles.items():
+    inherited: Dict[str, Dict[str, Any]] = {}
+    for saved_model_id, values in profiles.items():
+        model_id = migrate_legacy_model_id(saved_model_id)
         if model_id not in valid_models or not isinstance(values, dict):
             continue
         sent = model_profile_values(values)
-        checked = normalize_settings(sent)
+        # With the model, so an invalid precision falls back to this model's default.
+        checked = normalize_settings({**sent, "local_model": model_id})
         if sent:
-            normalized[model_id] = {key: checked[key] for key in sent}
-    return normalized
+            target = normalized if model_id == saved_model_id else inherited
+            target[model_id] = {key: checked[key] for key in sent}
+    return {**inherited, **normalized}
 
 
 def normalize_settings(settings: Optional[Dict[str, Any]]) -> Dict[str, Any]:
@@ -172,12 +180,16 @@ def normalize_settings(settings: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     normalized: Dict[str, Any] = {}
     valid_models = set(LOCAL_ASR_MODEL_MAP.values())
 
-    local_model = str(source.get("local_model", DEFAULT_SETTINGS["local_model"])).strip() or DEFAULT_SETTINGS["local_model"]
+    # Silent here (this runs for every snapshot, preset and profile); load_settings logs the migration of a saved file.
+    local_model = migrate_legacy_model_id(
+        str(source.get("local_model", DEFAULT_SETTINGS["local_model"])).strip() or DEFAULT_SETTINGS["local_model"]
+    )
     normalized["local_model"] = local_model if local_model in valid_models else DEFAULT_SETTINGS["local_model"]
     normalized["local_gpu_device"] = str(source.get("local_gpu_device", DEFAULT_SETTINGS["local_gpu_device"])).strip() or DEFAULT_SETTINGS["local_gpu_device"]
-    configured_precision = str(source.get("local_model_precision", DEFAULT_SETTINGS["local_model_precision"])).strip().lower()
+    fallback_precision = default_model_precision(normalized["local_model"])
+    configured_precision = str(source.get("local_model_precision", fallback_precision)).strip().lower()
     normalized["local_model_precision"] = (
-        configured_precision if configured_precision in SUPPORTED_MODEL_PRECISION_VALUES else DEFAULT_SETTINGS["local_model_precision"]
+        configured_precision if configured_precision in SUPPORTED_MODEL_PRECISION_VALUES else fallback_precision
     )
     normalized["local_model_cache_path"] = str(source.get("local_model_cache_path", "")).strip()
     configured_language = str(source.get("transcription_language", DEFAULT_SETTINGS["transcription_language"])).strip().lower()
@@ -190,11 +202,6 @@ def normalize_settings(settings: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     normalized["speaker_turns_enabled"] = (
         configured_turns if isinstance(configured_turns, bool) else DEFAULT_SETTINGS["speaker_turns_enabled"]
     )
-
-    try:
-        normalized["batch_wait_time_ms"] = max(0, int(source.get("batch_wait_time_ms", DEFAULT_SETTINGS["batch_wait_time_ms"])))
-    except (TypeError, ValueError):
-        normalized["batch_wait_time_ms"] = DEFAULT_SETTINGS["batch_wait_time_ms"]
 
     try:
         normalized["batch_max_segments"] = max(1, int(source.get("batch_max_segments", DEFAULT_SETTINGS["batch_max_segments"])))
@@ -261,14 +268,6 @@ def normalize_settings(settings: Optional[Dict[str, Any]]) -> Dict[str, Any]:
         if isinstance(configured_language_detection, bool)
         else DEFAULT_SETTINGS["cohere_language_detection"]
     )
-    configured_detection_model = str(
-        source.get("language_detection_model", DEFAULT_SETTINGS["language_detection_model"]) or ""
-    ).strip()
-    normalized["language_detection_model"] = (
-        configured_detection_model
-        if configured_detection_model in LANGUAGE_DETECTION_MODEL_OPTIONS.values()
-        else DEFAULT_SETTINGS["language_detection_model"]
-    )
 
     normalized["redimnet_max_batch_size"] = normalize_redimnet_max_batch_size(
         source.get("redimnet_max_batch_size", DEFAULT_SETTINGS["redimnet_max_batch_size"])
@@ -296,7 +295,27 @@ def load_settings() -> Dict[str, Any]:
 
     try:
         with open(SETTINGS_FILE, "r", encoding="utf-8") as file_obj:
-            return normalize_settings(json.load(file_obj))
+            saved = json.load(file_obj)
+        normalized = normalize_settings(saved)
+        saved_model = str(saved.get("local_model") or "").strip() if isinstance(saved, dict) else ""
+        if saved_model and migrate_legacy_model_id(saved_model) != saved_model:
+            # Replacing the active model is a model selection: values the operator already tuned for the successor
+            # win over those of the removed model. Otherwise the successor would run with the removed model's values
+            # and the next save would overwrite its profile with them.
+            saved_profiles = saved.get("model_profiles")
+            own_profile = (
+                normalized["model_profiles"].get(normalized["local_model"])
+                if isinstance(saved_profiles, dict) and isinstance(saved_profiles.get(normalized["local_model"]), dict)
+                else None
+            )
+            if own_profile:
+                normalized.update(own_profile)
+            print(
+                f"[INFO] Einstellungen: Modell '{saved_model}' wurde entfernt, "
+                f"es wird '{normalized['local_model']}' "
+                f"{'mit seinem gespeicherten Profil ' if own_profile else ''}verwendet."
+            )
+        return normalized
     except (json.JSONDecodeError, IOError) as exc:
         print(f"[FEHLER] Konnte Einstellungsdatei nicht laden: {exc}", file=sys.stderr)
         return DEFAULT_SETTINGS.copy()

@@ -17,7 +17,6 @@ from backend.genesis_whisper_server_globals import batch_history, current_settin
 
 KEY = ("model", "cpu", "cache", "de", "fp32")
 SETTINGS = {
-    "batch_wait_time_ms": 0,
     "batch_max_segments": 16,
     "batch_max_audio_seconds": 1000.0,
     "scheduler_long_job_min_chunks": 5,

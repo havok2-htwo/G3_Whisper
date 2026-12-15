@@ -6,6 +6,8 @@ detects by itself), the engine batch path and the "native" language detection, w
 
 from __future__ import annotations
 
+import contextlib
+import io
 import os
 import tempfile
 import unittest
@@ -23,14 +25,16 @@ from backend import genesis_whisper_server_model_manager as model_manager
 from backend import genesis_whisper_server_storage as storage
 from backend.genesis_whisper_server_globals import (
     COHERE_LANGUAGE_CODES,
-    COHERE_MODEL_ID,
     COHERE_V2_MODEL_ID,
+    LEGACY_COHERE_MODEL_ID,
+    LOCAL_ASR_MODEL_MAP,
+    PARAKEET_MODEL_ID,
     current_settings,
     get_effective_transcription_language,
     get_local_model_backend,
     language_detection_applies,
     local_model_components,
-    uses_cohere_backend,
+    migrate_legacy_model_id,
     uses_cohere_v2_backend,
     uses_language_detection_backend,
     uses_whisper_backend,
@@ -114,15 +118,36 @@ class _FakeModel:
 
 
 class RegistryTests(unittest.TestCase):
-    def test_model_is_its_own_backend_next_to_03_2026(self) -> None:
+    def test_model_is_its_own_backend(self) -> None:
         self.assertEqual(get_local_model_backend(COHERE_V2_MODEL_ID), "cohere_transcribe_v2")
         self.assertTrue(uses_cohere_v2_backend(COHERE_V2_MODEL_ID))
-        # Every 03-2026 branch (remote code, CUDA graphs, German fallback) stays away from 2.0.
-        self.assertFalse(uses_cohere_backend(COHERE_V2_MODEL_ID))
         self.assertFalse(uses_whisper_backend(COHERE_V2_MODEL_ID))
         self.assertTrue(uses_whole_audio_backend(COHERE_V2_MODEL_ID))
         self.assertTrue(uses_language_detection_backend(COHERE_V2_MODEL_ID))
-        self.assertTrue(uses_language_detection_backend(COHERE_MODEL_ID))
+
+    def test_it_is_the_default_model_with_bf16(self) -> None:
+        self.assertEqual(storage.DEFAULT_SETTINGS["local_model"], COHERE_V2_MODEL_ID)
+        self.assertEqual(storage.DEFAULT_SETTINGS["local_model_precision"], "bf16")
+        defaults = storage.normalize_settings({})
+        self.assertEqual(defaults["local_model"], COHERE_V2_MODEL_ID)
+        self.assertEqual(defaults["local_model_precision"], "bf16")
+
+    def test_the_removed_03_2026_is_no_model_any_more(self) -> None:
+        self.assertNotIn(LEGACY_COHERE_MODEL_ID, LOCAL_ASR_MODEL_MAP.values())
+        self.assertNotIn("cohere_transcribe", {get_local_model_backend(value) for value in LOCAL_ASR_MODEL_MAP.values()})
+        self.assertNotIn(LEGACY_COHERE_MODEL_ID, model_manager._supported_model_specs())
+        self.assertNotIn("cohere_transcribe", storage.MODEL_SETTINGS_FIELDS)
+        # Not migrated here: a request to delete the old model's files must never reach the 2.0 cache.
+        with self.assertRaises(ValueError):
+            model_manager.delete_model_cache(LEGACY_COHERE_MODEL_ID, "")
+
+    def test_the_removed_id_migrates_to_2_0(self) -> None:
+        self.assertEqual(LEGACY_COHERE_MODEL_ID, "CohereLabs/cohere-transcribe-03-2026")
+        self.assertEqual(migrate_legacy_model_id(LEGACY_COHERE_MODEL_ID), COHERE_V2_MODEL_ID)
+        self.assertEqual(migrate_legacy_model_id("  coherelabs/COHERE-transcribe-03-2026 "), COHERE_V2_MODEL_ID)
+        self.assertEqual(migrate_legacy_model_id(COHERE_V2_MODEL_ID), COHERE_V2_MODEL_ID)
+        self.assertEqual(migrate_legacy_model_id("openai/whisper-base"), "openai/whisper-base")
+        self.assertIsNone(migrate_legacy_model_id(None))
 
     def test_download_and_cache_check_need_no_remote_code(self) -> None:
         spec = model_manager._supported_model_specs()[COHERE_V2_MODEL_ID]
@@ -162,10 +187,10 @@ class LanguageRuleTests(unittest.TestCase):
         self.addCleanup(patcher.stop)
 
     def test_auto_stays_auto_with_and_without_detection(self) -> None:
-        # 03-2026 must never be prompted with "auto" and falls back to German; 2.0 detects by itself.
+        # 2.0 identifies the language by itself: "auto" reaches the engine with the detection switch on or off.
         self.assertEqual(get_effective_transcription_language(COHERE_V2_MODEL_ID, "auto"), "auto")
-        self.assertEqual(get_effective_transcription_language(COHERE_V2_MODEL_ID, "auto", detection=True), "auto")
-        self.assertEqual(get_effective_transcription_language(COHERE_MODEL_ID, "auto"), "de")
+        current_settings["cohere_language_detection"] = False
+        self.assertEqual(get_effective_transcription_language(COHERE_V2_MODEL_ID, "auto"), "auto")
         self.assertEqual(get_effective_transcription_language(COHERE_V2_MODEL_ID, "en"), "en")
 
     def test_detection_applies_to_auto_only_and_follows_the_switch(self) -> None:
@@ -233,7 +258,6 @@ class _NativeLidCase(unittest.TestCase):
                 "local_model_cache_path": "",
                 "local_gpu_device": "cpu",
                 "cohere_language_detection": True,
-                "language_detection_model": "openai/whisper-base",
             },
             clear=True,
         )
@@ -242,7 +266,7 @@ class _NativeLidCase(unittest.TestCase):
         components = dict(lid._lid_components)
         failure = dict(lid._lid_failure)
         lid._clear_components()
-        lid._lid_failure.update({"key": None, "error": None, "at": 0.0})
+        lid._lid_failure["error"] = None
 
         def restore() -> None:
             lid._lid_components.clear()
@@ -251,11 +275,6 @@ class _NativeLidCase(unittest.TestCase):
             lid._lid_failure.update(failure)
 
         self.addCleanup(restore)
-        # Neither a Whisper download nor a Whisper load may ever happen with 2.0.
-        for name in ("_download_snapshot", "_load_pretrained"):
-            patcher = mock.patch.object(lid, name, side_effect=AssertionError(f"{name} must not run"))
-            patcher.start()
-            self.addCleanup(patcher.stop)
 
     def load_asr(self, preferred: str = "en"):
         self.model = _FakeModel(preferred=preferred)
@@ -270,9 +289,11 @@ class _NativeLidCase(unittest.TestCase):
 
 
 class NativeDetectionTests(_NativeLidCase):
-    def test_the_detector_is_the_asr_model_and_needs_no_download(self) -> None:
+    def test_the_detector_is_the_asr_model(self) -> None:
         self.assertEqual(lid.configured_lid_model(), COHERE_V2_MODEL_ID)
-        self.assertTrue(lid.prepare_lid_model())
+        self.assertFalse(lid.load_lid_model())
+        self.load_asr()
+        self.assertTrue(lid.load_lid_model())
 
     def test_language_slot_logits_decide_among_the_14_languages(self) -> None:
         self.load_asr(preferred="en")
@@ -308,35 +329,55 @@ class NativeDetectionTests(_NativeLidCase):
         self.assertEqual(len(cropped), int(lid.NATIVE_LID_MAX_SECONDS * 16000))
         self.assertEqual(float(cropped[0]), float(16000 * 5))
 
-    def test_without_the_loaded_asr_model_detection_is_unavailable_not_a_whisper_load(self) -> None:
-        with self.assertRaises(lid.LanguageDetectionUnavailable):
+    def test_without_the_loaded_asr_model_detection_is_unavailable(self) -> None:
+        with self.assertRaises(lid.LanguageDetectionUnavailable) as raised:
             lid.detect_languages([np.zeros(16000, dtype=np.float32)])
-        self.assertFalse(lid.lid_status()["loaded"])
-        self.assertEqual(lid.lid_status()["model"], COHERE_V2_MODEL_ID)
+        self.assertIn("Cohere Transcribe 2.0 is not loaded", str(raised.exception))
+        status = lid.lid_status()
+        self.assertEqual(status["model"], COHERE_V2_MODEL_ID)
+        self.assertFalse(status["loaded"])
+        self.assertIn("not loaded", status["error"])
+
+    def test_another_loaded_asr_model_is_no_detector(self) -> None:
+        loaded = {"model": object(), "processor": object(), "model_backend": "whisper",
+                  "model_identifier": ("openai/whisper-large-v3-turbo", "cpu", "", "fp16")}
+        with mock.patch.dict(local_model_components, loaded):
+            with self.assertRaises(lid.LanguageDetectionUnavailable):
+                lid.detect_languages([np.zeros(16000, dtype=np.float32)])
+            self.assertFalse(lid.load_lid_model())
+
+    def test_status_names_no_detector_for_other_asr_models(self) -> None:
+        self.load_asr()
+        for model_id in ("openai/whisper-large-v3-turbo", PARAKEET_MODEL_ID):
+            current_settings["local_model"] = model_id
+            self.assertEqual(lid.lid_status(), {"model": None, "loaded": False, "error": None})
 
     def test_status_reports_loaded_with_the_asr_model(self) -> None:
         self.load_asr()
         self.assertEqual(lid.lid_status(), {"model": COHERE_V2_MODEL_ID, "loaded": True, "error": None})
 
-    def test_a_resident_whisper_detector_is_dropped(self) -> None:
-        self.load_asr(preferred="de")
-        lid._lid_components.update({"model": object(), "model_id": "openai/whisper-base"})
-        with mock.patch.object(lid, "_release_cuda_pool") as release:
-            [result] = lid.detect_languages([np.zeros(16000 * 2, dtype=np.float32)])
-        self.assertEqual(result.language, "de")
-        self.assertIsNone(lid._lid_components["model"])
-        release.assert_called()
-
-    def test_features_are_not_precomputed_for_the_native_detector(self) -> None:
+    def test_an_out_of_memory_batch_is_halved_until_the_asr_model_is_reloaded(self) -> None:
         self.load_asr()
-        lid.detect_languages([np.zeros(16000, dtype=np.float32)])
-        self.assertIsNone(lid.lid_features([np.zeros(16000, dtype=np.float32)]))
+        sizes: list[int] = []
 
-    def test_switching_to_2_0_unloads_a_whisper_detector(self) -> None:
-        lid._lid_components.update({"model": object(), "model_id": "openai/whisper-base"})
-        with mock.patch.object(lid, "_release_cuda_pool"):
-            self.assertTrue(lid.apply_lid_device_setting())
-        self.assertIsNone(lid._lid_components["model"])
+        def fake_batch(windows):
+            sizes.append(len(windows))
+            if len(windows) > 4:
+                raise RuntimeError("CUDA out of memory")
+            return np.zeros((len(windows), len(COHERE_LANGUAGE_CODES)), dtype=np.float32)
+
+        windows = [np.zeros(16000, dtype=np.float32)] * 10
+        with mock.patch.object(lid, "_run_native_batch", side_effect=fake_batch):
+            self.assertEqual(len(lid.detect_languages(windows)), 10)
+        # Ten short windows start as one batch; after the failure the size is halved and batches stop growing.
+        self.assertEqual(sizes, [10, 5, 2, 2, 2, 2, 2])
+        self.assertEqual(lid._lid_components["batch_size"], 2)
+        self.assertFalse(lid._lid_components["grow_batches"])
+        # A reloaded model (a new processor) may sit on another card: the batch size starts over.
+        self.load_asr()
+        lid.detect_languages(windows[:1])
+        self.assertEqual(lid._lid_components["batch_size"], lid.NATIVE_LID_BATCH_SIZE)
+        self.assertTrue(lid._lid_components["grow_batches"])
 
     def test_startup_warms_the_native_detector_only_with_detection_on(self) -> None:
         self.assertTrue(server._lid_warmup_wanted())
@@ -367,8 +408,9 @@ class SubmitByLanguageTests(unittest.TestCase):
         self.assertEqual(calls, [(3, "auto")])
         self.assertEqual(results, ["auto:0", "auto:1", "auto:2"])
 
-    def test_03_2026_still_gets_one_job_per_detected_language(self) -> None:
-        calls, results = self.submit(COHERE_MODEL_ID)
+    def test_the_measured_switch_prompts_one_job_per_detected_language(self) -> None:
+        with mock.patch.object(lid, "COHERE_V2_PROMPT_DETECTED_LANGUAGE", True):
+            calls, results = self.submit(COHERE_V2_MODEL_ID)
         self.assertEqual(sorted(calls), [(1, "en"), (2, "de")])
         self.assertEqual(results, ["de:0", "en:0", "de:1"])
 
@@ -378,27 +420,16 @@ class Transformers5CompatibilityTests(unittest.TestCase):
         # huggingface_hub >= 1.0 rejects resume_download; 2.0 skips the repo's example audio and tests.
         with tempfile.TemporaryDirectory() as cache, mock.patch.object(engine, "snapshot_download", return_value=cache) as download:
             engine._resolve_cohere_pretrained_source(COHERE_V2_MODEL_ID, cache, None)
-            engine._resolve_cohere_pretrained_source(COHERE_MODEL_ID, cache, "hf_token")
-        v2_kwargs, v1_kwargs = download.call_args_list[0].kwargs, download.call_args_list[1].kwargs
-        self.assertNotIn("resume_download", v2_kwargs)
-        self.assertNotIn("resume_download", v1_kwargs)
-        self.assertIn("assets/*", v2_kwargs["ignore_patterns"])
-        self.assertNotIn("ignore_patterns", v1_kwargs)
+            engine._resolve_cohere_pretrained_source(COHERE_V2_MODEL_ID, cache, "hf_token")
+        self.assertEqual(download.call_count, 2)
+        for call in download.call_args_list:
+            self.assertNotIn("resume_download", call.kwargs)
+            self.assertIn("assets/*", call.kwargs["ignore_patterns"])
+        self.assertEqual(download.call_args_list[1].kwargs["token"], "hf_token")
 
-    def test_remote_list_key_patterns_become_sets(self) -> None:
-        remote_class = type("RemoteModel", (), {"_keys_to_ignore_on_load_unexpected": ["a", "b"],
-                                                 "_keys_to_ignore_on_load_missing": None})
-        config = SimpleNamespace(auto_map={"AutoModelForSpeechSeq2Seq": "modeling.RemoteModel"})
-        with mock.patch("transformers.AutoConfig.from_pretrained", return_value=config), mock.patch(
-            "transformers.dynamic_module_utils.get_class_from_dynamic_module", return_value=remote_class
-        ):
-            engine._make_remote_model_class_compatible("snapshot", {})
-        self.assertEqual(remote_class._keys_to_ignore_on_load_unexpected, {"a", "b"})
-        self.assertIsNone(remote_class._keys_to_ignore_on_load_missing)
-
-
-if __name__ == "__main__":
-    unittest.main()
+    def test_the_model_is_loaded_without_remote_code(self) -> None:
+        kwargs = engine._build_model_kwargs("bf16", False, "cpu", torch.bfloat16, "sdpa")
+        self.assertNotIn("trust_remote_code", kwargs)
 
 
 class GraphBucketTests(unittest.TestCase):
@@ -408,6 +439,9 @@ class GraphBucketTests(unittest.TestCase):
         self.assertEqual(pick_bucket(1, 500), (1, 10.0))
         self.assertEqual(pick_bucket(3, 1001), (4, 10.0))
         self.assertEqual(pick_bucket(3, 1002), (4, 20.0))
+        # 26 s holds the 25 s superchunks of long files.
+        self.assertEqual(pick_bucket(8, 2601), (8, 26.0))
+        self.assertEqual(pick_bucket(8, 2602), (8, 35.0))
         self.assertEqual(pick_bucket(16, 3501), (16, 35.0))
         self.assertIsNone(pick_bucket(17, 100))
         self.assertIsNone(pick_bucket(1, 3502))
@@ -453,3 +487,99 @@ class GraphBucketTests(unittest.TestCase):
                 engine._transcribe_cohere_v2_batch(processor, model, audio, language="auto", batch_size=16)
             self.assertEqual(graphs.calls, 1)
         self.assertEqual(model.generate_calls, 2)
+
+
+class CudaGraphSettingTests(unittest.TestCase):
+    def test_setting_defaults_on_and_is_strict_bool(self) -> None:
+        self.assertTrue(storage.DEFAULT_SETTINGS["cohere_cuda_graphs"])
+        self.assertTrue(storage.normalize_settings({})["cohere_cuda_graphs"])
+        self.assertTrue(storage.normalize_settings({"cohere_cuda_graphs": "no"})["cohere_cuda_graphs"])
+        self.assertTrue(storage.normalize_settings({"cohere_cuda_graphs": 0})["cohere_cuda_graphs"])
+        self.assertFalse(storage.normalize_settings({"cohere_cuda_graphs": False})["cohere_cuda_graphs"])
+        self.assertTrue(storage.normalize_settings({"cohere_cuda_graphs": True})["cohere_cuda_graphs"])
+
+    def test_engine_reads_the_setting(self) -> None:
+        with mock.patch.dict(current_settings, {}, clear=True):
+            self.assertTrue(engine._cohere_cuda_graphs_enabled())
+            current_settings["cohere_cuda_graphs"] = False
+            self.assertFalse(engine._cohere_cuda_graphs_enabled())
+
+
+class EngineGraphInstallTests(unittest.TestCase):
+    """The engine's glue around the 2.0 graphs; the graphs themselves are faked (no CUDA here)."""
+
+    def setUp(self) -> None:
+        graphs = mock.patch.object(engine, "_COHERE_V2_GRAPHS", None)
+        graphs.start()
+        self.addCleanup(graphs.stop)
+        settings = mock.patch.dict(current_settings, {"cohere_cuda_graphs": True}, clear=True)
+        settings.start()
+        self.addCleanup(settings.stop)
+        self.cuda_device = mock.patch.object(
+            engine, "_get_model_device_and_dtype", return_value=(torch.device("cuda", 0), torch.bfloat16)
+        )
+
+    def test_cpu_model_gets_no_graphs(self) -> None:
+        with mock.patch.object(engine, "install_cohere_v2_graphs") as install:
+            engine._install_cohere_v2_graphs(_FakeModel(), _FakeProcessor())
+        install.assert_not_called()
+        self.assertIsNone(engine._COHERE_V2_GRAPHS)
+        self.assertIsNone(engine.get_cohere_v2_graph_stats())
+
+    def test_disabled_setting_installs_nothing(self) -> None:
+        current_settings["cohere_cuda_graphs"] = False
+        with self.cuda_device, mock.patch.object(engine, "install_cohere_v2_graphs") as install:
+            engine._install_cohere_v2_graphs(_FakeModel(), _FakeProcessor())
+        install.assert_not_called()
+        self.assertIsNone(engine._COHERE_V2_GRAPHS)
+
+    def test_successful_install_keeps_the_handle_and_reports_its_stats(self) -> None:
+        model, processor = _FakeModel(), _FakeProcessor()
+        handle = SimpleNamespace(model=model, stats={"graphs": 12, "graph_memory_mb": 1200.0, "replays": 0})
+        with self.cuda_device, mock.patch.object(engine, "install_cohere_v2_graphs", return_value=handle) as install:
+            engine._install_cohere_v2_graphs(model, processor)
+        install.assert_called_once_with(model, processor, mock.ANY)
+        self.assertIs(engine._COHERE_V2_GRAPHS, handle)
+        self.assertEqual(engine.get_cohere_v2_graph_stats(), handle.stats)
+
+    def test_failed_install_leaves_eager_generate(self) -> None:
+        with self.cuda_device, mock.patch.object(
+            engine, "install_cohere_v2_graphs", return_value=None
+        ), mock.patch.object(engine.torch.cuda, "empty_cache") as empty_cache:
+            engine._install_cohere_v2_graphs(_FakeModel(), _FakeProcessor())
+        self.assertIsNone(engine._COHERE_V2_GRAPHS)
+        empty_cache.assert_called_once()
+
+    def test_cleanup_uninstalls_graphs_before_emptying_the_cache(self) -> None:
+        # Their private graph pools stay reserved when empty_cache runs while the graphs still exist.
+        events: list[str] = []
+        engine._COHERE_V2_GRAPHS = SimpleNamespace(stats={})
+        loaded = {"model": object(), "processor": object()}
+        with mock.patch.dict(local_model_components, loaded), mock.patch.object(
+            engine, "uninstall_cohere_v2_graphs", side_effect=lambda: events.append("uninstall")
+        ), mock.patch.object(engine.torch.cuda, "is_available", return_value=True), mock.patch.object(
+            engine.torch.cuda, "synchronize"
+        ), mock.patch.object(
+            engine.torch.cuda, "empty_cache", side_effect=lambda: events.append("empty_cache")
+        ), mock.patch.object(engine, "DYNAMO_AVAILABLE", False):
+            engine._cleanup_previous_model()
+        self.assertEqual(events, ["uninstall", "empty_cache"])
+        self.assertIsNone(engine._COHERE_V2_GRAPHS)
+
+
+class LegacyModelLoadTests(unittest.TestCase):
+    def test_a_load_of_the_removed_id_is_a_load_of_2_0(self) -> None:
+        # Without the guard the unknown id would be loaded as a Whisper checkpoint.
+        loaded = {"model": object(), "processor": object(), "model_backend": "cohere_transcribe_v2",
+                  "model_identifier": (COHERE_V2_MODEL_ID, "cpu", "", "bf16")}
+        stderr = io.StringIO()
+        with mock.patch.dict(local_model_components, loaded), mock.patch.object(
+            engine, "_cleanup_previous_model", side_effect=AssertionError("must count as already loaded")
+        ), contextlib.redirect_stderr(stderr):
+            self.assertTrue(engine.load_local_asr_model(LEGACY_COHERE_MODEL_ID, "cpu", "", "bf16"))
+        self.assertIn(LEGACY_COHERE_MODEL_ID, stderr.getvalue())
+        self.assertIn(COHERE_V2_MODEL_ID, stderr.getvalue())
+
+
+if __name__ == "__main__":
+    unittest.main()

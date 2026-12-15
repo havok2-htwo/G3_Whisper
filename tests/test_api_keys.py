@@ -345,7 +345,7 @@ class HuggingFaceTokenTests(unittest.TestCase):
     def test_empty_or_masked_put_keeps_the_token(self) -> None:
         for sent in ({}, {"huggingface_token": ""}, {"huggingface_token": "hf_…abcd"}):
             with self.subTest(sent=sent):
-                response = self.client.put("/api/admin/settings", json={"batch_wait_time_ms": 50, **sent})
+                response = self.client.put("/api/admin/settings", json={"batch_max_segments": 50, **sent})
                 self.assertEqual(response.status_code, 200, response.text)
                 self.assertNotIn("SECRETVALUE", response.text)
                 self.assertEqual(admin.current_settings["huggingface_token"], "hf_SECRETVALUEabcd")

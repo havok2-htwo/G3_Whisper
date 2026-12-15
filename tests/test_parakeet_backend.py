@@ -16,7 +16,7 @@ from backend.genesis_whisper_server_globals import (
     LOCAL_ASR_MODEL_SPECS,
     PARAKEET_MODEL_ID,
     get_local_model_backend,
-    uses_cohere_backend,
+    uses_cohere_v2_backend,
     uses_parakeet_backend,
     uses_whole_audio_backend,
     uses_whisper_backend,
@@ -39,12 +39,12 @@ class ParakeetRegistryTests(unittest.TestCase):
         self.assertIn("Parakeet TDT 0.6B v3 (ONNX)", LOCAL_ASR_MODEL_SPECS)
         self.assertEqual(get_local_model_backend(PARAKEET_MODEL_ID), "parakeet")
         self.assertTrue(uses_parakeet_backend(PARAKEET_MODEL_ID))
-        self.assertFalse(uses_cohere_backend(PARAKEET_MODEL_ID))
+        self.assertFalse(uses_cohere_v2_backend(PARAKEET_MODEL_ID))
         self.assertFalse(uses_whisper_backend(PARAKEET_MODEL_ID))
 
     def test_parakeet_and_cohere_share_the_whole_audio_path_whisper_does_not(self):
         self.assertTrue(uses_whole_audio_backend(PARAKEET_MODEL_ID))
-        self.assertTrue(uses_whole_audio_backend("CohereLabs/cohere-transcribe-03-2026"))
+        self.assertTrue(uses_whole_audio_backend("CohereLabs/cohere-transcribe-2.0"))
         self.assertFalse(uses_whole_audio_backend("openai/whisper-large-v3-turbo"))
 
     def test_download_requires_the_onnx_files_not_the_transformers_ones(self):

@@ -165,21 +165,7 @@ def _supported_model_specs() -> dict[str, dict[str, Any]]:
         }
         for label, spec in LOCAL_ASR_MODEL_SPECS.items()
     }
-    specs["CohereLabs/cohere-transcribe-03-2026"]["required_files"] = (
-        "config.json",
-        "preprocessor_config.json",
-        "processor_config.json",
-        "configuration_cohere_asr.py",
-        "modeling_cohere_asr.py",
-        "processing_cohere_asr.py",
-        "tokenization_cohere_asr.py",
-        "tokenizer_config.json",
-        "tokenizer.model",
-    )
-    specs["CohereLabs/cohere-transcribe-03-2026"]["required_any_groups"] = (
-        ("model.safetensors", "model.safetensors.index.json", "pytorch_model.bin", "pytorch_model.bin.index.json"),
-    )
-    # Native transformers 5 model: no remote code, the feature extractor lives in processor_config.json.
+    # Native transformers 5 model: the feature extractor lives in processor_config.json.
     specs[COHERE_V2_MODEL_ID]["required_files"] = (
         "config.json",
         "processor_config.json",

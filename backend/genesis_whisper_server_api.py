@@ -25,7 +25,12 @@ from .genesis_whisper_server_local_asr_engine import (
     load_local_asr_model,
     transcribe_local_asr_batch,
 )
-from .genesis_whisper_server_lid import decide_item_languages, decide_transcript_items, submit_by_language
+from .genesis_whisper_server_lid import (
+    decide_from_transcription,
+    decide_item_languages,
+    decide_transcript_items,
+    submit_by_language,
+)
 from .genesis_whisper_server_storage import log_transcription
 from .genesis_whisper_server_vid import generate_voice_vector
 from .genesis_whisper_server_wxc import split_audio_into_superchunks
@@ -119,10 +124,14 @@ def create_api(app: FastAPI) -> FastAPI:
         batch_start = time.monotonic()
         detect = language_detection_applies(model_id, local_processing_key[3])
         decision = None
+        deferred = False
         if detect and uses_whole_audio_backend(model_id):
-            # Cohere + "auto": the detected speech pieces decide where a long file is cut (one job per
-            # language), exactly like /v2/audio/process.
-            segmented_audio, decision = await decide_transcript_items(request.app.state.local_gpu_lock, audio_data)
+            # Cohere 2.0 + "auto": the detected speech pieces decide where a long file is cut, exactly like
+            # /v2/audio/process.
+            segmented_audio, decision = await decide_transcript_items(
+                request.app.state.local_gpu_lock, audio_data, defer_single_item=True
+            )
+            deferred = decision is None
         elif uses_whole_audio_backend(model_id):
             # Cohere accepts whole recordings, but a long one must still reach the
             # scheduler as chunks so live requests can run between them.
@@ -132,7 +141,7 @@ def create_api(app: FastAPI) -> FastAPI:
         segment_count = len(segmented_audio)
         item_languages = None
         detection_ms = 0
-        if decision is None and segment_count and detect:
+        if decision is None and segment_count and detect and not deferred:
             decision = await decide_item_languages(request.app.state.local_gpu_lock, segmented_audio)
         if decision is not None:
             item_languages = decision.languages
@@ -151,6 +160,13 @@ def create_api(app: FastAPI) -> FastAPI:
                 )
             except ModelFailoverError as exc:
                 raise HTTPException(status_code=503, detail=str(exc)) from exc
+            if deferred:
+                # One item: the label comes from the transcription itself, a separate pass only without logits.
+                decision = decide_from_transcription(segmented_audio, batch_results)
+                if decision is None:
+                    decision = await decide_item_languages(request.app.state.local_gpu_lock, segmented_audio)
+                effective_language = decision.language
+                detection_ms = decision.duration_ms
             model_id = served_model_id(batch_results, model_id)
             transcription_text = combine_transcription_chunks([result.text for result in batch_results])
             batch_ids = sorted({result.batch_id for result in batch_results})
