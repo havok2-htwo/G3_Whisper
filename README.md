@@ -8,14 +8,17 @@
 It provides a simple upload API for audio and video files, features a protected admin dashboard, and currently supports three local ASR paths:
 
 - Whisper models via Hugging Face `transformers`
-- `CohereLabs/cohere-transcribe-03-2026` (default on first start)
+- `CohereLabs/cohere-transcribe-2.0` (Cohere Transcribe 2.0, default on first start: 2B, Apache 2.0, not gated, its
+  own language detection; native in `transformers` >= 5.27, which needs Python >= 3.11; see "Cohere Transcribe 2.0" below)
 - `istupakov/parakeet-tdt-0.6b-v3-onnx` (NVIDIA Parakeet TDT 0.6B v3 as ONNX, run through `onnx-asr`; see "Parakeet (ONNX)" below)
 
-Cohere Transcribe is a gated model: accept its license at [https://huggingface.co/CohereLabs/cohere-transcribe-03-2026](https://huggingface.co/CohereLabs/cohere-transcribe-03-2026) with the Hugging Face account whose token you configure, otherwise the download fails.
+The predecessor `CohereLabs/cohere-transcribe-03-2026` and the Whisper language detector that only served it were
+removed; "Cohere Transcribe 2.0" below holds the comparison behind that, [CHANGELOG.md](x:/dev/G3_WHISPER/docs/CHANGELOG.md)
+the way back.
 
 Voice vectors are generated exclusively with the pinned, open-weight ReDimNet2-B6 LM
 `vb2+vox2+cnc2_v0` model and are always L2-normalized 192-dimensional vectors.
-For gated Hugging Face models, the runtime loader can use the saved admin-setting token or `HUGGINGFACE_TOKEN` / `HF_TOKEN`.
+None of the ASR models above is gated. For gated Hugging Face repositories, the runtime loader can use the saved admin-setting token or `HUGGINGFACE_TOKEN` / `HF_TOKEN`.
 
 This file acts as the central functional and technical reference for this repository. If the code and the README diverge, the following rule applies: The README must be updated in the same work step until it accurately reflects the current state again.
 
@@ -233,7 +236,7 @@ Behavior:
 - If `voice_ident=true`, the request is intentionally processed serially under a GPU lock.
 - If the active model is a Whisper model, audio is split into speech segments prior to batch inference.
 - If the active model is Cohere or Parakeet, the request is cut into superchunks (Silero regions merged to about 25 s) and queued like any other job, so live requests can run between the chunks of a long file.
-- For gated Cohere loads, the runtime path now completes an incomplete Hugging Face snapshot first and only then loads the model from the finished local snapshot.
+- For Cohere loads, the runtime path completes an incomplete Hugging Face snapshot first (no token needed) and only then loads the model from the finished local snapshot.
 - Only the native `POST /transcribe/` route can return a `voice_vector`.
 - The legacy response keys remain unchanged, but `voice_vector` now contains exactly 192 ReDimNet2 values instead of the former 512 values.
 
@@ -438,7 +441,7 @@ The current ASR model list is maintained centrally in [backend/genesis_whisper_s
 
 Currently available:
 
-- `CohereLabs/cohere-transcribe-03-2026`
+- `CohereLabs/cohere-transcribe-2.0` (label "Cohere Transcribe 2.0 (2B)", the default)
 - `istupakov/parakeet-tdt-0.6b-v3-onnx` (Parakeet TDT 0.6B v3, ONNX; label "Parakeet TDT 0.6B v3 (ONNX)")
 - `openai/whisper-large-v3-turbo`
 - `openai/whisper-large-v3`
@@ -447,29 +450,106 @@ Currently available:
 - `openai/whisper-base`
 - `openai/whisper-tiny`
 
+### Cohere Transcribe 2.0
+
+`CohereLabs/cohere-transcribe-2.0` (Apache 2.0, not gated, 2.15B parameters, a 48-layer encoder and a small
+decoder) is the default model. It loads through the native `transformers` class
+`CohereAsrV2ForConditionalGeneration` (no remote code), bf16 or fp16, sdpa attention; bf16 is the default precision
+(measured faster than fp16 with the same text). It knows 14 languages and has its own language detection: the prompt
+slot `<|unklang|>` lets the model decide, but it does not say which language it chose.
+
+- **Language detection:** with `auto` and `cohere_language_detection` on, 2.0 is its own detector (see "Cohere
+  Language Detection" below); no second model is downloaded or loaded. On the owner's de/en meeting it agreed with
+  the former whisper-base detector on all 30 s windows and was right on the 2-4 s crops where whisper-base read German
+  as en/ar/zh/ko/pt.
+- **Labels, not prompts:** the detected languages label clips, chunks, speakers and turns and cut long files at
+  language changes, but the text is decoded with 2.0's own detection (one job, key `auto`). Prompting
+  each chunk with its label translated a short English interjection of a German speaker into German; 2.0's own
+  detection kept it ("Yeah, what's your point?"). Without any detection 2.0 lost a sentence at a de/en chunk boundary,
+  so the language cut stays on by default. `COHERE_V2_PROMPT_DETECTED_LANGUAGE` in
+  [backend/genesis_whisper_server_lid.py](x:/dev/G3_WHISPER/backend/genesis_whisper_server_lid.py) switches back to prompting.
+- **Decoding:** `verbatim` mode (keeps fillers and false starts), at most 16 rows per call, the processor chunks items over
+  35 s itself, `max_new_tokens` = 10 per second of the longest row + 24 (a 9 ms tail piece otherwise ran to the 512-token
+  limit and stalled its whole batch).
+- **CUDA graphs** (`cohere_cuda_graphs`, default on): the server decodes 2.0 greedily itself instead of calling
+  `model.generate` ([backend/genesis_whisper_server_cohere_v2_graphs.py](x:/dev/G3_WHISPER/backend/genesis_whisper_server_cohere_v2_graphs.py)).
+  One decoder step over static key/value buffers is recorded as a `torch.cuda.CUDAGraph` and replayed once per token;
+  the encoder is a graph too for batches of up to 2 rows (larger batches run it eagerly). No `torch.compile`, Triton
+  or C++ compiler is involved. Batches are padded to 1/2/4/8/16 rows and 10/20/26/35 s; all shapes are recorded when
+  the model loads and pin about 0.74 GB (the load log line names graph count, memory and recording time). More than
+  16 rows and any failure decode with `model.generate`. Measured on the RTX 5090 (2026-12-15, bf16, engine only):
+  10 min in 16-row batches 3.1 s with `generate`, 0.99 s with graphs; five single clips of 2-30 s 3.55 s -> 0.82 s.
+  About 1 in 10 texts differs from eager decoding in single words, either way. The setting (admin checkbox "Cohere
+  CUDA graphs") takes effect on the next model (re)load: restart the server or change model, device, precision or
+  cache path. `int8_bnb` and CPU loads always decode eager.
+
+Measured on the RTX 5090 (2026-12-15, server, warm wall time; A = the former default
+`CohereLabs/cohere-transcribe-03-2026` in fp16 with its own CUDA graphs and the whisper-base language detector, both
+removed since; 2.0 = bf16 with the step graphs above and native detection; 2.0 eager = `model.generate`. Column A
+and 2.0 eager were measured with the 500 ms batch wait that existed then; the wait no longer exists):
+
+| Request | A | 2.0 | 2.0 eager |
+|---|---|---|---|
+| `transcript`, de/en meeting 10 min | 3.43 s | 2.80 s | 5.96 s |
+| `diarization`, same | 10.47 s | 10.01 s | 14.53 s |
+| `transcript`, English 5.4 min | 2.05 s | 1.72 s | 3.49 s |
+| `transcript`, German 17.8 min | 5.12 s | 5.29 s | 10.9 s |
+| `diarization`, same | 17.06 s | 17.08 s | 22.93 s |
+| `transcript` + `speaker_turns`, 60 s live section | 0.98-1.14 s | 0.75-0.87 s | 1.84-2.64 s |
+| `transcript`, 4-15 s clip | 0.57-0.63 s | 0.08-0.12 s | 0.88-1.11 s |
+
+Several users at once (median / p95 per request, each user sends one request after the other):
+
+| Load | A | 2.0 |
+|---|---|---|
+| 1 user, clips of 2-8 s | 0.59 / 0.70 s | 0.07 / 0.12 s |
+| 4 users, clips of 2-8 s | 0.17 / 0.37 s | 0.07 / 0.12 s |
+| 12 users, clips of 2-8 s | 0.27 / 0.78 s | 0.26 / 0.33 s |
+| 12 users, clips of 2-8 s, no pause | 0.39 / 1.26 s | 0.28 / 0.34 s |
+| 1 user, 60 s sections with `speaker_turns` | 1.12 / 1.25 s | 0.83 / 0.89 s |
+| 4 users, same | 2.28 / 3.45 s | 2.36 / 2.98 s |
+| 8 users, same | 5.35 / 6.42 s | 4.95 / 6.79 s |
+
+A single ASR item (audio up to 60 s) takes its language label from the decoding pass itself: the step graph keeps
+the logits of the 14 language tokens at the language slot, so no separate detection pass runs (it cost 83 ms per clip
+and its own GPU-lock hold; 64 of 64 test clips got the same label and text either way). Longer files and
+diarizations need the labels before they are cut and keep the detection pass (0.7-1.2 s of the times above).
+
+Quality on the de/en meeting: A hallucinated an English sentence in German speech, translated an English interjection
+into German and misheard names; 2.0 kept both languages and the names. On the single-language files 2.0 with and
+without graphs gave the same words (99.7-100 %). Whole-card VRAM at idle after startup: 7.5 GB (A 7.7 GB, 2.0 eager 6.8 GB);
+peak during these runs 10.2-12.0 GB.
+
+This comparison is the record behind replacing 03-2026 with 2.0. The git tag
+`rollback/vor-entfernung-cohere-03-2026` is the last state that contains 03-2026 and the Whisper detector.
+
 ### Cohere Language Detection
 
-Cohere Transcribe takes the language as its decoder prompt and cannot detect it. With an effective language `auto`
-(request `auto` or none, server setting `auto`) and `cohere_language_detection` on (default), the server asks a small
-Whisper model (`language_detection_model`, default `openai/whisper-base`, about 0.15 GB) for the language before ASR:
-one encoder pass per 30 s window, one decoder step, a softmax over only the 14 Cohere languages
-([backend/genesis_whisper_server_lid.py](x:/dev/G3_WHISPER/backend/genesis_whisper_server_lid.py)).
+Cohere Transcribe 2.0 picks a language itself when its prompt carries `<|unklang|>`, but it does not report which
+one. With an effective language `auto` (request `auto` or none, server setting `auto`) and
+`cohere_language_detection` on (default), the server therefore asks the loaded model for the language before ASR: one
+encoder pass plus one decoder step over its prompt up to the language slot, a softmax over the 14 language tokens
+([backend/genesis_whisper_server_lid.py](x:/dev/G3_WHISPER/backend/genesis_whisper_server_lid.py)). Each window is
+cut to its middle 15 s; windows are sorted by length and batched by 16.
 
 - Clips up to 60 s get one decision. Long files are detected per Silero speech region (over 30 s in parts): the file
   majority is the prior, a piece of at least 1.5 s keeps its own language when confident (0.5 for the majority, 0.85 for
   another one), runs of shorter pieces are pooled into one window of up to 8 s, the rest take the nearest confident
-  neighbour's; superchunks never mix two languages. Each language
-  becomes its own ASR job, texts keep their order; a single-language file is chunked exactly as before.
+  neighbour's; superchunks never mix two languages. The pieces
+  are labelled with their language and the file stays one ASR job; a single-language file is chunked exactly as before.
 - Diarization decides once per diarization speaker from up to 30 s of the speaker's clean windows; weak speakers take the
   confident speakers' majority. The speaker's language is the prior per turn: a turn of at least 1.5 s whose own detection
-  (same batched pass) reaches 0.85 for another language runs in that language (mixed diarization clusters, a speaker switching
+  (same batched pass) reaches 0.85 for another language is labelled with that language (mixed diarization clusters, a speaker switching
   for a sentence). WXC chunks are cut at language changes, a single-language file is chunked exactly as before.
 - An explicit language always wins. Whisper detects by itself, Parakeet ignores the language: neither runs detection.
-- The detector loads from the model cache (downloaded on first use on a worker thread, outside the GPU lock), follows
-  `local_gpu_device` (FP16 on CUDA, FP32 on CPU), runs under the GPU lock in slices (features computed outside it) and is warmed at startup when Cohere
-  is active; it is unloaded when another ASR model is selected. If it cannot be loaded, Cohere falls back to `de`
-  (`COHERE_FALLBACK_LANGUAGE`); a v2 response then carries `LANGUAGE_DETECTION_UNAVAILABLE` (v1 only logs it).
-- Measured on the owner's recordings on CPU, whisper-base: 100 % on 30 s windows, 95.5 % on 4 s crops, 83.6 % on 2 s.
+- The detected languages are labels and cut points; the text is decoded with the model's own detection (see "Labels,
+  not prompts" above).
+- The detector is the loaded ASR model: nothing else is downloaded, loaded or kept in VRAM. It runs under the GPU lock
+  in slices of 16 windows. While Cohere 2.0 is not loaded (for example after a failed load), detection is unavailable
+  and the language labels fall back to `de` (`COHERE_FALLBACK_LANGUAGE`; the text is still decoded with the model's
+  own detection); a v2 response then carries `LANGUAGE_DETECTION_UNAVAILABLE` (v1 only logs it).
+- With `cohere_language_detection` off, 2.0 still decodes `auto` with its own detection; results report `auto`,
+  nothing is labelled and long files are not cut at language changes.
 - Known limitation: the diarization text cleanup drops CJK/kana/Hangul and WXC alignment keeps only Latin-letter words,
   so `zh`/`ja`/`ko`/`ar`/`el` diarization text is lossy.
 
@@ -520,9 +600,11 @@ The local ASR path already utilizes several optimizations:
 - configurable GPU model precision via admin settings: `bf16`, `fp16`, `int8_bnb`, `fp8`, or `fp32`
   - `bf16` is the recommended precision.
   - `fp8` is experimental (see "Experimental fp8 Precision" below).
-- optional 8-bit Transformers loading through `bitsandbytes` for lower model VRAM usage
-- `torch.compile(...)`, if available and sensible (Cohere: only without CUDA graphs and only when a C++ compiler and Triton exist)
-- Cohere CUDA graphs for encoder and greedy decoder plus a cuDNN-free eager encoder (see "Cohere CUDA Graphs" below)
+- optional 8-bit Transformers loading through `bitsandbytes` for lower model VRAM usage (`int8_bnb`; Cohere 2.0 then
+  decodes without CUDA graphs, and this combination has not been verified)
+- `torch.compile(...)` for Whisper models, if available
+- Cohere 2.0 CUDA graphs: a recorded decoder-step graph and encoder graphs over bucketed shapes, no `torch.compile`,
+  Triton or C++ compiler needed (see "Cohere Transcribe 2.0" above)
 - `sdpa` as the attention standard
 - `flash_attention_2` only if `flash_attn` is installed
 - Batch queue for Whisper
@@ -574,9 +656,10 @@ The batch worker follows the same rules as the OmniVoice TTS queue, adapted to t
 5. **Long-job slots.** Jobs with at least `scheduler_long_job_min_chunks` chunks (default
    5) count against `scheduler_max_parallel_long_jobs` (default 2, `0` = unlimited);
    further long jobs wait in FIFO order. Short jobs never wait for a slot.
-6. **Batch wait.** `batch_wait_time_ms` only delays a batch that is not full yet while a
-   fresh job is present, so simultaneous live requests share one batch; the chunks of
-   an already-served job are never waited for.
+
+Batches form on their own: the worker never holds a batch back to wait for more
+requests. It plans the batch again once it got the GPU, so requests that arrived while
+the GPU was busy share that batch.
 
 `GET /api/admin/queue` exposes `jobs` (active/waiting jobs with progress and queue
 wait), `recent_jobs`, and per-batch `unique_request_count` / `fast_path`.
@@ -606,7 +689,8 @@ paid both. After the warmup transcription the ASR CUDA cache is trimmed. ReDimNe
 eager-loaded and warmed for its CUDA batch buckets up to `redimnet_max_batch_size` (1/2/4/8, largest
 first, ~4 s each on an RTX 4090). The prepared shapes stay warm, so the first embedding and later diarization
 tail batches avoid first-shape latency spikes; the allocator pool the warmup reserved is released by
-the idle trim 5 s later (before, the process idled at 8.5 GB after startup instead of 6.3 GB).
+the idle trim 5 s later (before, the process idled at 8.5 GB after startup instead of 6.3 GB; measured with the
+former default model 03-2026).
 
 Both warmups are best-effort: any warmup failure (for example an unsupported precision) is logged
 and never blocks server startup. Batching does not duplicate the model: model weights stay
@@ -635,7 +719,7 @@ MMS_FA alignment, sentence verification, embedding requests, the startup warmups
 phase restarts the 5 s grace, and a phase that runs while the trim waits for the GPU lock cancels that
 trim, so the pool is never released in the middle of a diarization. Measured on the RTX 5090 before
 this: the trim only followed ASR batches, so the process idled at about 9.5 GB after a diarization or
-an embedding request and 8.5 GB after startup instead of about 6.3 GB. The next request re-reserves its pool; measured on an RTX 4090 this costs about +80 ms once for
+an embedding request and 8.5 GB after startup instead of about 6.3 GB (with the former default model 03-2026). The next request re-reserves its pool; measured on an RTX 4090 this costs about +80 ms once for
 a padded ReDimNet batch, and steady live traffic (requests every few seconds) never idles long enough
 to pay it. Without the trim, a 47-minute diarization job left the process at 17 GB reserved on a 24 GB
 card shared with the former DIA service and OmniVoice, Windows paged part of it to system memory, and ReDimNet ran ~100x
@@ -644,70 +728,6 @@ Explicit model unload/free-memory operations and emergency CUDA-OOM recovery rem
 this automatic setting. The `start.bat` launcher additionally sets
 `PYTORCH_CUDA_ALLOC_CONF=garbage_collection_threshold:0.8,max_split_size_mb:256` before launch to
 reduce reserved-pool fragmentation (note: `expandable_segments` is ignored on Windows).
-
-### Cohere CUDA Graphs
-
-For `CohereLabs/cohere-transcribe-03-2026` on CUDA with `fp16` or `bf16`, the model's encoder and
-greedy decoder are replayed as captured CUDA graphs
-([backend/genesis_whisper_server_cohere_cuda_graphs.py](x:/dev/G3_WHISPER/backend/genesis_whisper_server_cohere_cuda_graphs.py)).
-The eager path is almost pure kernel-launch overhead for short clips: HF `generate` pays Python
-overhead for every token, and cuDNN builds a new convolution plan the first time each encoder
-length appears (+400-550 ms per new length). No `torch.compile`, Triton or C++ compiler is needed.
-
-- **Decoder:** `model.generate` is replaced on the instance. Cross-attention K/V are computed once
-  per request into static buffers padded to 448 encoder frames (35 s of audio), the ~9-token prompt
-  runs eagerly, and every following one-token step is one graph replay per batch bucket
-  (1/2/4/8/16, self-KV length 320). EOS tracking stays inside the graph. The KV buffers are sized
-  for 16 rows once and shared by all batch buckets.
-- **Encoder:** `model.encoder.forward` is replaced. Features are zero-padded to 128-frame buckets
-  (28 buckets up to 3584 frames = 35 s) and batch buckets 1/2/4 (larger batches are split); the output
-  is sliced back to the eager shape. Padding is a mathematical no-op for the valid frames (length
-  masks, masked attention keys, zeroed conv pad frames, eval BatchNorm).
-- **Fallbacks:** sampling, beams, unknown `generate` kwargs, a non-uniform prompt mask, more than
-  16 rows, more than 35 s, CPU tensors and every shape that is not captured route to the original
-  eager code. The eager encoder always runs with cuDNN disabled (also when graphs are off), which
-  removes the per-length plan penalty; this is safe because all CUDA phases of the process are
-  serialized on one host thread.
-- **Thread rule:** graphs are installed and captured inside `load_local_asr_model`, which the server
-  only calls through `run_blocking_gpu_phase` (startup warmup, admin reload, lazy load in the batch
-  worker). That GPU executor thread owns the graphs; only it may capture new shapes later. Any
-  other thread replays existing graphs and runs missing shapes eagerly, because a capture breaks
-  when another thread synchronizes, empties the cache or allocates concurrently.
-- **Warmup:** decoder batches 1/2/4 plus encoder batch 1 for all 28 frame buckets (largest first)
-  are captured at load time: ~5 s extra and ~550 MB of graph memory (static buffers + private graph
-  pools). Decoder 8/16 and encoder 2/4 are captured lazily on first use (~0.3-0.5 s once each; the
-  first batch-2/4 encoder capture also captures that bucket's largest shape first so later shapes
-  reuse its pool blocks instead of growing it).
-- **VRAM ceiling:** only the buckets above can be captured (89 graphs at most) and graph memory has a
-  hard budget of 1536 MB; beyond it a shape simply stays eager. Measured worst case on the RTX 4090
-  with every allowed bucket captured in production-like order: 1.32 GB graph memory (+1.55 GB
-  reserved over the model floor). Graph memory survives the idle CUDA trim by design and is
-  released on model unload/reload.
-- **Not used for** `int8_bnb`, `fp8` (quantized kernels) or `fp32` (unverified); those keep the eager
-  path with the cuDNN-free encoder. When graphs are active, the `transcribe(compile=True)` path is
-  disabled; without graphs it is used only when a C++ compiler and Triton are both present.
-
-Measured through the real engine (`process_local_asr_batch` on the GPU executor thread, RTX 4090
-shared with other services, fp16), transcripts byte-identical in every case:
-
-| Workload | eager (before) | eager, cuDNN off | CUDA graphs |
-| --- | --- | --- | --- |
-| 2 s clip (warm median) | 269 ms | 257 ms | 30 ms |
-| 14.4 s file (warm median) | 905 ms | 920 ms | 116 ms |
-| mixed batch of 3 (2 s / 7 s / 14.4 s) | 915 ms | 948 ms | 170 ms |
-| 20 random 1-20 s clips, warm (total) | 16.9-23.8 s | 17.3-17.8 s | 2.2 s |
-| 20 random 1-20 s clips, first time per length (total / max) | 28.7 s / 8.4 s | 13.3 s / 1.2 s | 1.9 s / 0.17 s |
-
-The setting `cohere_cuda_graphs` (default `true`, admin checkbox "Cohere CUDA graphs") takes effect
-on the next model (re)load: restart the server or change model, device, precision or cache path.
-
-The graphs need the decoder's `eos_token_id` and `pad_token_id`. Some Cohere snapshots (the default
-`.\models` cache on the dev PC) lack `generation_config.json`, and `config.json` carries no token ids
-either; the graphs then refused to install and every request silently ran eager (about 1.1 s instead
-of 0.1 s per clip, 48x instead of 114x real time on 16 concurrent clips). The engine now fills the
-missing ids from the model config or the tokenizer (`<|endoftext|>` = 3, `<pad>` = 2) after loading
-and logs a `[WARNUNG] Cohere-Snapshot ohne generation_config.json/Token-IDs` line. Re-downloading the
-snapshot is not required.
 
 ### Experimental fp8 Precision
 
@@ -719,21 +739,6 @@ The precision setting accepts an experimental `fp8` value that loads the model w
   load but inference would fail.
 - The `kernels` package is intentionally not installed automatically (it can break model loading);
   install it manually with `pip install -U kernels` if you want real fp8.
-- Because `fp8` uses `bf16` compute, it also avoids the fp16 attention-mask overflow that
-  `int8_bnb` would otherwise hit on the Cohere ASR model.
-
-The Cohere ASR model hardcodes a `-1e9` attention-mask fill value, which overflows fp16 (the
-compute dtype `int8_bnb` forces) and used to raise `RuntimeError: value cannot be converted to
-type c10::Half without overflow`. A guard on `torch.Tensor.masked_fill` now clamps such scalar
-fill values to the tensor dtype's `finfo` bounds, so **`int8_bnb` works** (and saves the most
-weight VRAM). In-range values and `fp32`/`bf16` are unaffected. `bf16` remains the most robust
-choice for maximum compatibility.
-
-Backend-specific exception:
-
-- The Cohere ASR model is currently intentionally loaded with `attn_implementation="eager"` because the current Transformers integration for this model does not properly support `sdpa` or `flash_attention_2` yet.
-- On Windows, the internal Cohere `transcribe()` compile path is disabled if no `cl.exe` is found.
-- For gated Cohere models, the runtime loader now reuses the configured Hugging Face token for both direct `from_pretrained(...)` calls and a full fallback `snapshot_download(...)` when the local cache is incomplete.
 
 Currently not included as a fixed integrated standard:
 
@@ -765,10 +770,9 @@ Principle:
 The most important environment variables:
 
 - `HUGGINGFACE_TOKEN`
-  - required for gated Hugging Face models such as `CohereLabs/cohere-transcribe-03-2026` unless the token is saved in the admin UI
+  - needed only for gated Hugging Face repositories (the pyannote segmentation checkpoint, see "Diarization and Profile Matching"); no ASR model of this server is gated
   - **Note:** Can now optionally be configured directly via the Admin Settings UI, which takes precedence over `.env`.
   - **Important:** A token entered only during a manual cache download is not sufficient for later runtime loading. The token must be persisted in Admin Settings or `.env`.
-  - **Important:** The same saved token is now also used by the runtime loader itself when Cohere needs to complete missing snapshot files such as `tokenizer.model`.
 - `GENESIS_GPU_LEASE_PATH`
   - optional path to a file lock shared with another GPU process on the same card that honours the same lease
   - when unset, each process keeps only its existing in-process GPU serialization
@@ -801,7 +805,7 @@ The active default values come from [backend/genesis_whisper_server_storage.py](
 
 A fresh install (no `logs/genesis_whisper_settings.json` yet) starts with these defaults plus the built-in
 `24GB VRAM` tier (`FIRST_START_PRESET` in `backend/genesis_whisper_server_presets.py`): `batch_max_audio_seconds`
-`400`, `redimnet_max_batch_size` `4`, fp16, CUDA graphs and trim on (see "GPU Tier Presets"). The server saves the
+`400`, `redimnet_max_batch_size` `4`, bf16, CUDA graphs and trim on (see "GPU Tier Presets"). The server saves the
 result and logs one line naming the preset, so the dashboard shows what runs. It is a single-card tier and leaves
 `local_gpu_device` at `auto`; the two-card `24+8 VRAM` tier is never applied automatically. Existing installs (a
 settings file exists) keep their saved settings. In Docker the entrypoint only seeds the model cache path into
@@ -809,18 +813,17 @@ settings file exists) keep their saved settings. In Docker the entrypoint only s
 
 Plain defaults:
 
-- `local_model`: `CohereLabs/cohere-transcribe-03-2026` (gated, see [license page](https://huggingface.co/CohereLabs/cohere-transcribe-03-2026))
+- `local_model`: `CohereLabs/cohere-transcribe-2.0`
 - `local_gpu_device`: `auto`
-- `local_model_precision`: `fp16`
+- `local_model_precision`: `bf16` (the default of Cohere 2.0; a Whisper model without a saved precision runs `fp16`)
 - `local_model_cache_path`: `.\models`
 - `transcription_language`: `auto`
-- `batch_wait_time_ms`: `500`
 - `batch_max_segments`: `16`
 - `batch_max_audio_seconds`: `100.0`
 - `cuda_memory_trim_after_batch`: `true`
-- `cohere_cuda_graphs`: `true` (applies on the next model load)
-- `cohere_language_detection`: `true` (Cohere + `auto` detects the language per request; off means `de`)
-- `language_detection_model`: `openai/whisper-base` (or `openai/whisper-small`, `openai/whisper-large-v3-turbo`; applies on save, never reloads the ASR model)
+- `cohere_cuda_graphs`: `true` (Cohere 2.0; applies on the next model load)
+- `cohere_language_detection`: `true` (Cohere 2.0 + `auto` labels the language per request; off, 2.0 decodes with its own detection and
+  results report `auto`)
 - `redimnet_max_batch_size`: `8` (1/2/4/8; applies on save, no restart)
 - `debug_retain_history_audio`: `false`
 - `huggingface_token`: empty string
@@ -830,6 +833,18 @@ Plain defaults:
 Settings files from before the DIA removal may still contain `diarization_engine`,
 `dia_server_base_url` or `dia_api_key`: they load without error, the keys are ignored and
 the next save drops them. The diarization always runs in this process.
+
+Settings files from before the removal of Cohere Transcribe 03-2026: a saved `local_model` (also a saved preset, or a
+`model_profiles` entry unless 2.0 already has its own) that names `CohereLabs/cohere-transcribe-03-2026` is migrated to
+`CohereLabs/cohere-transcribe-2.0` on load, with one log line; the saved `local_model_precision` is kept. If 03-2026
+was the active model and the file already holds an own `model_profiles` entry for 2.0, 2.0 runs with that profile's
+values instead (as after a model selection). `language_detection_model` (the removed Whisper detector) is ignored on
+load and dropped by the next save, and so is `batch_wait_time_ms` (the removed batch wait), also in a saved preset or
+`model_profiles` entry. Model files on disk are never deleted by the server.
+
+One behaviour changes with the migration: with `transcription_language` `auto` and `cohere_language_detection` off,
+03-2026 decoded German (`de`); 2.0 decodes with its own language identification. An install that relied on that
+combination for German must set `transcription_language` to `de`.
 
 ## Admin Endpoints
 
@@ -860,8 +875,10 @@ Active admin routes:
 
 Admin settings updates are partial merges: omitted fields retain their saved values, so
 older clients do not erase newer settings. Unknown fields (for example the removed
-`diarization_engine`, `dia_server_base_url`, `dia_api_key` of an older admin UI) are
-accepted and ignored.
+`diarization_engine`, `dia_server_base_url`, `dia_api_key`, `language_detection_model`,
+`batch_wait_time_ms` of an older admin UI or client) are accepted and ignored. A
+`local_model` that names the removed `CohereLabs/cohere-transcribe-03-2026` is treated
+as `CohereLabs/cohere-transcribe-2.0`.
 
 ### Model Selection
 
@@ -876,11 +893,12 @@ order in the admin is: pick the model, then its presets, then its settings.
   restores the previous selection and model and returns the real error with HTTP 500. Requests
   accepted during that failed selection run on the restored model. Selecting the active model
   while it is not loaded retries the load.
-- A model selected for the first time starts from the tier it owns (Cohere `24GB VRAM`,
-  Parakeet `Parakeet 8GB VRAM`), a Whisper size keeps the current values. In both cases it
-  takes the old model's effective language, so clients keep getting the same language:
-  `/transcribe/` and `/v1/audio/transcriptions` cannot send one. Cohere's `auto` stays `auto` while
-  language detection is on (the next model detects too) and means `de` when it is off.
+- A model selected for the first time starts from the tier it owns (Cohere 2.0 `24GB VRAM`,
+  Parakeet `Parakeet 8GB VRAM`), a Whisper size keeps the current values, except that it does not
+  take over Cohere 2.0's precision: selected from 2.0 it starts with `fp16` (bf16 is measured for
+  2.0 only). In both cases it takes the old model's language, so clients keep getting the same
+  language: `/transcribe/` and `/v1/audio/transcriptions` cannot send one. `auto` stays `auto`,
+  with Cohere's language detection on or off (every model with `auto` identifies the language itself).
 - `model_profiles` is one extra key in the settings file. All other keys stay top-level, so
   provisioning scripts keep editing them directly, and `PUT` with `local_model` keeps working.
 - The admin form sends `expected_local_model` with `PUT`. When another model became active
@@ -891,48 +909,48 @@ order in the admin is: pick the model, then its presets, then its settings.
 - Language validation stays global: a language a model does not use is still a valid request.
 
 Settings presets: the admin settings panel offers the built-in GPU tiers `32GB VRAM`
-(RTX 5090) and `24GB VRAM` (RTX 4090), both with every G3 service on one card, and
+(RTX 5090) and `24GB VRAM` (RTX 4090 or RTX 3090), both with every G3 service on one card, and
 `24+8 VRAM` (Whisper on the 24 GB card of a 3090 + 2070S box; the GPU is picked by card
 size; the diarization runs inside Whisper, so the 2070S is not used by this service), plus presets saved from the current form. Loading a preset only fills the form;
 Save Settings applies it. Presets hold only model, device, precision, batching, scheduler
 and VRAM settings, never the token, the language or the model cache
-path; saved presets live in `logs/genesis_whisper_presets.json`. The tier values were
-measured on the RTX 5090 (see "GPU Tier Presets" below). A preset belongs to a model: the
-listing derives `model_id` (the three GPU tiers Cohere, `Parakeet 8GB VRAM` Parakeet, saved
+path; saved presets live in `logs/genesis_whisper_presets.json`. With Cohere 2.0 only the
+`32GB VRAM` tier is measured so far (see "GPU Tier Presets" below). A preset belongs to a model: the
+listing derives `model_id` (the three GPU tiers Cohere 2.0, `Parakeet 8GB VRAM` Parakeet, saved
 presets their `local_model`, `null` fits every model) and `?model_id=` filters by it.
 
 ### GPU Tier Presets
 
-Measured on the RTX 5090 (2026-10-16, in-process with the service's own modules, Cohere
-Transcribe fp16 + ReDimNet2-B6 + MMS_FA, `start.bat` allocator settings). Process VRAM is
-NVML card usage minus the desktop baseline (cross-checked with the Windows per-process
-counter: 9672 vs 9671 MiB).
+The three GPU tiers belong to Cohere Transcribe 2.0. Measured with it on the RTX 5090 (2026-12-15, server, bf16 +
+ReDimNet2-B6 + MMS_FA, native language detection). The numbers are whole-card VRAM; the card carried about 0.9 GB of
+desktop. The table was taken with the first CUDA-graph implementation (about 1.2 GB of graphs); with the current step
+graphs (about 0.74 GB) the same card idled at 7.5 GB and peaked at 10.2-12.0 GB over the three test files.
 
 | Tier | Values | Idle | Peak |
 | --- | --- | --- | --- |
-| `32GB VRAM` | fp16, `cohere_cuda_graphs` on, `batch_max_segments` 16, `batch_max_audio_seconds` 400, trim on, `redimnet_max_batch_size` 8 | ~6.3 GB | 9.7 GB |
-| `24GB VRAM` | same, `redimnet_max_batch_size` 4 | ~6.3 GB | ~8.3 GB |
-| `24+8 VRAM` | same as `24GB VRAM`; `local_gpu_device` = the 24 GB card | ~6.6 GB (RTX 3090, V5-fast) | ~9.9 GB (RTX 3090, V5-fast; whole card ~20.7 GB with EMBED, RERANK, OmniVoice) |
+| `32GB VRAM` | bf16, `cohere_cuda_graphs` on, `batch_max_segments` 16, `batch_max_audio_seconds` 400, trim on, `redimnet_max_batch_size` 8 | 7.4 GB (whole card, after startup) | 12.9 GB (whole card, during a diarization) |
+| `24GB VRAM` | same, `redimnet_max_batch_size` 4 | not measured with Cohere 2.0 yet | not measured with Cohere 2.0 yet |
+| `24+8 VRAM` | same as `24GB VRAM`; `local_gpu_device` = the 24 GB card | not measured with Cohere 2.0 yet | not measured with Cohere 2.0 yet |
 | `Parakeet 8GB VRAM` | `local_model` Parakeet TDT 0.6B v3 (ONNX), `batch_max_segments` 4, `batch_max_audio_seconds` 100, `redimnet_max_batch_size` 2, trim on; no device pinning | ~3.3 GB (Parakeet alone) | ~5.2 GB (Parakeet alone; ReDimNet and MMS_FA on the same card not measured) |
 
-Why these values:
+Not measured with Cohere 2.0 yet: every card below the RTX 5090. That covers the 24 GB cards (RTX 4090, RTX 3090),
+the 3090 + 2070S box with its other services on the 3090, and 8 GB cards. The two 24 GB tiers keep the values they
+had; whether their peak still leaves the headroom those boxes need has to be measured on that hardware before it is
+relied on.
+
+Why these values (apart from the precision they were chosen with the former default model 03-2026 on the RTX 5090,
+2026-10-16, and were kept unchanged for 2.0; the throughput and timing numbers below are from that run):
 
 - `batch_max_audio_seconds` on a 60-min transcription: 50 s 207x, 100 s (default) 283x,
-  200 s 336x, 400 s 393x, 800 s 398x real time. At 400 s the batches hit the 16-segment cap;
-  the ASR peak is the same (6.56 GB at 200 s, 6.58 GB at 400 s). The cost is latency: a live
-  request can wait about 0.9 s behind one bulk batch instead of about 0.37 s.
-- ReDimNet batch 8 / 4 / 2 reserves 2816 / 1442 / 746 MiB (384 / 213 / 110 windows/s). A
-  60-min diarization takes 19.6 s at 8 and 23.2 s at 4; the peak drops from 9.7 to 8.3 GB.
-- Cohere CUDA graphs cost about 1.0 GB idle and peak for 2.8x faster 60-min ASR and about
-  10x lower per-clip inference latency. bf16 measured the same VRAM and speed within 2-3 %.
-- The peak (9.7 GB) is ASR weights ~4.4 GB + graphs ~1.0 GB + ASR activations ~0.3 GB +
-  ReDimNet pool + MMS_FA ~0.6 GB + CUDA context ~0.85 GB; it already appears with 5-min
-  audio, so it does not grow with the recording length.
-- `batch_wait_time_ms` is not part of the tiers: the 500 ms default adds up to 0.5 s to
-  every fresh live request (clip latency 0.56-0.67 s, of which 0.5 s is waiting); 50-100 ms
-  would likely be enough but was not measured.
-- Whisper does not fit the 8 GB 2070S (weights + graphs + ReDimNet + MMS_FA + context
-  exceed 9 GB, no bf16), so there is no `8+24 VRAM` tier.
+  200 s 336x, 400 s 393x, 800 s 398x real time. At 400 s the batches hit the 16-segment cap.
+  The cost is latency: a live request can wait about 0.9 s behind one bulk batch instead of
+  about 0.37 s.
+- ReDimNet batch 8 / 4 / 2 reserves 2816 / 1442 / 746 MiB (384 / 213 / 110 windows/s), whatever
+  the ASR model. A 60-min diarization took 19.6 s at 8 and 23.2 s at 4.
+- bf16 is the precision 2.0 was measured with (faster than fp16, same text).
+- There is no batch wait to tune: batches form on their own while the GPU is busy (see
+  [Fair ASR Scheduling](#fair-asr-scheduling)).
+- There is no `8+24 VRAM` tier: Cohere 2.0 next to ReDimNet and MMS_FA on an 8 GB card is not measured.
 
 `debug_retain_history_audio` is a diagnostics-only, default-off setting for investigating
 sporadic latency and transcription differences. When enabled, successful requests through
@@ -1120,11 +1138,9 @@ The admin benchmark also accepts audio or video and uses the same audio loading 
 - The admin frontend intentionally uses the German number format for metrics so that RTF, seconds, and VRAM values remain unambiguously readable.
 - The active speech detection path is energy-based. The `webrtcvad` helper implementation is currently not used in the main runtime flow.
 - The OpenAI-compatible `POST /v1/audio/transcriptions` route currently uses the active saved server model/settings and mainly varies the response shape for client compatibility.
-- The Cohere model relies on `trust_remote_code`; the dynamic modules required for this are cached locally within the project under [`models/hf_modules`](x:/dev/G3_WHISPER/models/hf_modules) instead of in the global user cache.
-- Cohere is only treated as cache-ready when its local snapshot contains the expected remote-code files, tokenizer assets including `tokenizer.model`, and model weights. Incomplete snapshots are intentionally surfaced as `partial`.
-- If a gated Cohere snapshot is incomplete but a valid Hugging Face token is configured, the runtime loader now performs a full `snapshot_download(...)` before loading the local snapshot.
-- On Windows, if no `cl.exe` is available, Cohere continues to run without the optional internal compile path.
-- The Cohere ASR model hardcodes a `-1e9` attention-mask value that overflows fp16; a `masked_fill` fp16 guard now clamps it, so `int8_bnb` (max weight-VRAM save) works. `bf16` is still the most robust choice; experimental `fp8` needs the optional `kernels` package.
+- Cohere 2.0 is only treated as cache-ready when its local snapshot contains `config.json`, `processor_config.json`, `tokenizer_config.json`, `tokenizer.json` and the weights (`model.safetensors` or its index). Incomplete snapshots are intentionally surfaced as `partial`.
+- Snapshots of the removed `CohereLabs/cohere-transcribe-03-2026` (`models--CohereLabs--cohere-transcribe-03-2026`) and the `hf_modules` folder of its remote code stay on disk; the server no longer lists, loads or deletes them. Removing them is an operator decision.
+- `bf16` is the most robust precision choice; experimental `fp8` needs the optional `kernels` package.
 - On Windows, Hugging Face may warn about degraded cache behavior without symlink support. Developer Mode or elevated execution improves this, but the cache still works without it.
 - Existing 512-D voice profiles are incompatible with the new 192-D model space and are not converted automatically. Recreate each profile from its reference audio before using it with v2.
 - Existing 512-D model/cache files are left on disk deliberately; removing them is an operator decision and not part of startup migration.

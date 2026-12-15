@@ -6,7 +6,7 @@ validation and never reloads the model by itself.
 
 Built-in tiers (one name per target machine, identical across the G3 services):
 - "32GB VRAM"  RTX 5090, every G3 service on one card, whole-card peak <= 30 GB.
-- "24GB VRAM"  RTX 4090, every G3 service on one card, whole-card peak <= 23 GB.
+- "24GB VRAM"  RTX 4090 / RTX 3090, every G3 service on one card, whole-card peak <= 23 GB.
 - "24+8 VRAM"  3090 (24 GB) + 2070S (8 GB) box, this service on the 24 GB card.
 The number in front names the card the service runs on. Whisper always runs on the 24 GB card of the two-GPU box
 (it does not fit the 8 GB card), so there is no "8+24 VRAM" tier here; the diarization runs inside this process, so
@@ -31,7 +31,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from . import genesis_whisper_server_globals as whisper_globals
 from . import genesis_whisper_server_storage as storage
-from .genesis_whisper_server_globals import LOGS_DIR, get_effective_transcription_language
+from .genesis_whisper_server_globals import LOGS_DIR, get_effective_transcription_language, migrate_legacy_model_id
 from .genesis_whisper_server_storage import MODEL_TUNED_KEYS, PRESET_KEYS, normalize_settings
 
 PRESETS_FILE = os.path.join(LOGS_DIR, "genesis_whisper_presets.json")
@@ -45,28 +45,23 @@ CARD_MATCH_TOLERANCE_MIB = 2048
 
 # =====================================================================================================================
 # BUILT-IN TIER VALUES
-# Measured on the RTX 5090 (2026-10-16, in-process, Cohere Transcribe fp16 + ReDimNet2-B6 + MMS_FA), see
-# README.md "GPU Tier Presets" for the per-point numbers.
-# - batch_max_audio_seconds 400: 60-min transcription 393x real time vs 283x at the default 100 (200: 336x, 800: 398x,
-#   batches then hit the 16-segment cap); ASR peak +0 MB (6.56 GB at 200 s, 6.58 GB at 400 s). The cost is latency: a
-#   live request can wait about 0.9 s behind one bulk batch instead of about 0.37 s.
-# - cohere_cuda_graphs on: about +1.0 GB idle and peak for 2.8x faster 60-min ASR and about 10x lower clip latency.
-# - fp16: bf16 measured the same VRAM and speed within 2-3 %; fp16 is the measured default.
+# The tiers run Cohere Transcribe 2.0. Measured with it so far is only the 32GB tier: RTX 5090 (2026-12-15, bf16,
+# CUDA graphs on, 16 segments / 400 s batches, ReDimNet batch 8, native language detection), whole card 7.4 GB idle
+# after startup and 12.9 GB peak during a diarization, with about 0.9 GB of desktop on the card. The 24 GB tiers
+# (RTX 4090, RTX 3090) are not measured with 2.0 yet; they keep the values chosen for its predecessor.
+# - local_model_precision bf16: measured faster than fp16 on 2.0 with the same text.
+# - cohere_cuda_graphs on: decoder-step and encoder CUDA graphs, paid with a fixed graph pool on the card.
+# - batch_max_audio_seconds 400: bulk transcription fills its batches (up to the 16-segment cap). The cost is latency:
+#   a live request can wait behind one bulk batch.
 # - redimnet_max_batch_size: the largest single VRAM item after the ASR weights. 8 reserves 2816 MiB, 4 1442 MiB; a
-#   60-min diarization takes 19.6 s at 8 vs 23.2 s at 4. Peak 9.7 GB at 8, 8.3 GB at 4.
-# - cuda_memory_trim_after_batch on: idle drops back to about 6.3 GB 5 s after the last GPU phase.
-# batch_wait_time_ms stays out: the 500 ms default adds up to 0.5 s to every fresh live request, a lower value was not
-# measured yet (see CHANGELOG).
+#   60-min diarization took 19.6 s at 8 vs 23.2 s at 4 (measured with the predecessor model, 2026-10-16).
+# - cuda_memory_trim_after_batch on: idle drops back shortly after the last GPU phase.
 # local_gpu_device is never listed here: single-card tiers leave it alone, the two-card tier gets it from card matching.
-# The V5-fast batch diarization (FP16 ReDimNet windows) adds its own pool on top of the 5090 numbers above: measured on
-# the RTX 3090 (2026-11, ReDimNet batch 4) about 6.6 GB idle and 9.9 GB peak for this process, the whole card with
-# EMBED, RERANK and OmniVoice about 20.7 GB peak, so the 24 GB tiers keep their headroom.
-# Whisper does not fit the 8 GB 2070S (weights 4.4 + graphs 1.0 + ReDimNet + MMS_FA + context > 9 GB, no bf16), so
-# there is no "8+24 VRAM" tier.
+# There is no "8+24 VRAM" tier: Cohere 2.0 next to ReDimNet and MMS_FA on an 8 GB card is not measured.
 # =====================================================================================================================
-# The model, batch_wait_time_ms and the scheduler keys stay as the operator set them (measured with their defaults).
+# The model and the scheduler keys stay as the operator set them (measured with their defaults).
 _TIER_COMMON: Dict[str, Any] = {
-    "local_model_precision": "fp16",
+    "local_model_precision": "bf16",
     "cohere_cuda_graphs": True,
     "batch_max_segments": 16,
     "batch_max_audio_seconds": 400.0,
@@ -74,22 +69,23 @@ _TIER_COMMON: Dict[str, Any] = {
 }
 BUILTIN_PRESETS: Dict[str, Dict[str, Any]] = {
     "32GB VRAM": {
-        "description": "RTX 5090, all G3 services on one card (whole-card peak <= 30 GB). Cohere fp16 with CUDA graphs, "
-        "400 s ASR batches, ReDimNet batch 8: about 6.3 GB idle, 9.7 GB peak for this process (measured on the RTX 5090).",
+        "description": "RTX 5090, all G3 services on one card (whole-card peak <= 30 GB). Cohere Transcribe 2.0 bf16 "
+        "with CUDA graphs, 400 s ASR batches, ReDimNet batch 8: whole card 7.4 GB idle after startup, 12.9 GB peak "
+        "during a diarization, including about 0.9 GB of desktop (measured on the RTX 5090).",
         "target_vram_gb": None,
         "values": {**_TIER_COMMON, "redimnet_max_batch_size": 8},
     },
     "24GB VRAM": {
-        "description": "RTX 4090, all G3 services on one card (whole-card peak <= 23 GB). Cohere fp16 with CUDA graphs, "
-        "400 s ASR batches, ReDimNet batch 4: about 6.3 GB idle, 8.3 GB peak for this process (measured on the RTX 5090).",
+        "description": "RTX 4090 / RTX 3090, all G3 services on one card (target: whole-card peak <= 23 GB). Cohere "
+        "Transcribe 2.0 bf16 with CUDA graphs, 400 s ASR batches, ReDimNet batch 4. VRAM not measured with Cohere "
+        "Transcribe 2.0 yet.",
         "target_vram_gb": None,
         "values": {**_TIER_COMMON, "redimnet_max_batch_size": 4},
     },
     "24+8 VRAM": {
         "description": "3090 + 2070S box, Whisper on the 3090 (24 GB) with OmniVoice, EMBED and RERANK; the diarization "
-        "runs in this process, the 2070S stays free. Same values as 24GB VRAM (ReDimNet batch 4): about 6.6 GB idle, "
-        "9.9 GB peak for this process with the V5-fast diarization, whole card about 20.7 GB peak (measured on the "
-        "RTX 3090).",
+        "runs in this process, the 2070S stays free. Same values as 24GB VRAM (ReDimNet batch 4). VRAM not measured "
+        "with Cohere Transcribe 2.0 on the RTX 3090 yet.",
         "target_vram_gb": 24,
         "values": {**_TIER_COMMON, "redimnet_max_batch_size": 4},
     },
@@ -102,6 +98,8 @@ BUILTIN_PRESETS: Dict[str, Dict[str, Any]] = {
         "values": {
             **_TIER_COMMON,
             "local_model": whisper_globals.PARAKEET_MODEL_ID,
+            # Parakeet ignores the precision; fp16 is what a Whisper model selected afterwards inherits.
+            "local_model_precision": "fp16",
             "batch_max_segments": 4,
             "batch_max_audio_seconds": 100.0,
             "redimnet_max_batch_size": 2,
@@ -109,21 +107,23 @@ BUILTIN_PRESETS: Dict[str, Dict[str, Any]] = {
     },
 }
 
-# The model a built-in was measured on. A map, not a key in `values`: loading a tier fills the form, and the three GPU
+# The model a built-in belongs to. A map, not a key in `values`: loading a tier fills the form, and the three GPU
 # tiers must keep leaving the model choice alone.
 BUILTIN_PRESET_MODELS: Dict[str, str] = {
-    "32GB VRAM": whisper_globals.COHERE_MODEL_ID,
-    "24GB VRAM": whisper_globals.COHERE_MODEL_ID,
-    "24+8 VRAM": whisper_globals.COHERE_MODEL_ID,
+    "32GB VRAM": whisper_globals.COHERE_V2_MODEL_ID,
+    "24GB VRAM": whisper_globals.COHERE_V2_MODEL_ID,
+    "24+8 VRAM": whisper_globals.COHERE_V2_MODEL_ID,
     "Parakeet 8GB VRAM": whisper_globals.PARAKEET_MODEL_ID,
 }
 # The tier a model starts from the first time it is selected. The two-card tier never applies by itself.
 MODEL_START_PRESETS: Dict[str, str] = {
-    whisper_globals.COHERE_MODEL_ID: FIRST_START_PRESET,
+    whisper_globals.COHERE_V2_MODEL_ID: FIRST_START_PRESET,
     whisper_globals.PARAKEET_MODEL_ID: "Parakeet 8GB VRAM",
 }
 
 _lock = threading.RLock()
+# Saved presets whose removed model was already reported; the listing re-reads the file on every request.
+_reported_legacy_presets: set[str] = set()
 
 
 def _atomic_write_text(path: str, text: str) -> None:
@@ -172,9 +172,21 @@ def _load_user_presets() -> Dict[str, Dict[str, Any]]:
     if isinstance(data, dict):
         for name, entry in data.items():
             if isinstance(entry, dict) and isinstance(entry.get("values"), dict) and name not in BUILTIN_PRESETS:
+                values = preset_values(entry["values"])
+                saved_model = entry["values"].get("local_model")
+                if (
+                    isinstance(saved_model, str)
+                    and migrate_legacy_model_id(saved_model.strip()) != saved_model.strip()
+                    and name not in _reported_legacy_presets
+                ):
+                    _reported_legacy_presets.add(name)
+                    print(
+                        f"[INFO] Preset '{name}': Modell '{saved_model.strip()}' wurde entfernt, "
+                        f"es wird '{values['local_model']}' verwendet."
+                    )
                 presets[str(name)] = {
                     "name": str(name),
-                    "values": preset_values(entry["values"]),
+                    "values": values,
                     "created_at": entry.get("created_at"),
                 }
     return presets
@@ -206,6 +218,8 @@ def resolve_presets(model_id: Optional[str] = None) -> List[Dict[str, Any]]:
 
     With model_id only the presets of that model plus those without a model (usable for every model).
     """
+    if model_id:
+        model_id = migrate_legacy_model_id(model_id)
     cards_mib = _cuda_cards_mib()
     result: List[Dict[str, Any]] = []
     for name, preset in BUILTIN_PRESETS.items():
@@ -246,23 +260,22 @@ def resolve_presets(model_id: Optional[str] = None) -> List[Dict[str, Any]]:
 
 
 def model_selection_values(settings: Dict[str, Any], model_id: str) -> Dict[str, Any]:
-    """Tuned values for model_id replacing the model of settings: its profile, else its start tier, else nothing.
+    """Tuned values for model_id replacing the model of settings: its profile, else its start tier, else (apart
+    from the precision, see below) nothing.
 
     Clients cannot send a language on /transcribe/ and /v1, so without a saved language the new model takes the one
-    the old model really used: Cohere with "auto" and language detection detects per request, so the next model
-    gets "auto" (Whisper detects by itself); with detection off Cohere runs German, and a Whisper model must not
-    start detecting instead.
+    the old model really ran with. "auto" stays "auto": Cohere 2.0 and Whisper both detect by themselves.
     """
     start_preset = BUILTIN_PRESETS.get(MODEL_START_PRESETS.get(model_id, ""), {})
     source = settings.get("model_profiles", {}).get(model_id) or start_preset.get("values", {})
     values = {key: source[key] for key in MODEL_TUNED_KEYS if key in source}
+    # A model without profile and tier keeps the current values, except a precision that is Cohere 2.0's: bf16 is
+    # measured for 2.0 only, so the next model starts with its own default.
+    if "local_model_precision" not in values and whisper_globals.uses_cohere_v2_backend(settings["local_model"]):
+        values["local_model_precision"] = storage.default_model_precision(model_id)
     values.setdefault(
         "transcription_language",
-        get_effective_transcription_language(
-            settings["local_model"],
-            settings["transcription_language"],
-            detection=settings.get("cohere_language_detection", True) is True,
-        ),
+        get_effective_transcription_language(settings["local_model"], settings["transcription_language"]),
     )
     return values
 

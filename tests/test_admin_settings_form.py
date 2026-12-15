@@ -12,7 +12,7 @@ from pathlib import Path
 
 SETTINGS_FORM = Path(__file__).resolve().parent.parent / "frontend" / "src" / "settingsForm.ts"
 SERVICE_FIELDS = ["segmentation_model_path", "huggingface_token"]
-BASELINE = {"local_model": "cohere", "batch_max_segments": 16, "batch_wait_time_ms": 500, "segmentation_model_path": ""}
+BASELINE = {"local_model": "cohere", "batch_max_segments": 16, "batch_max_audio_seconds": 100, "segmentation_model_path": ""}
 
 
 def node_strips_types() -> bool:
@@ -49,10 +49,10 @@ class MergeServerSettingsTests(unittest.TestCase):
     typed = {**BASELINE, "batch_max_segments": 3, "segmentation_model_path": "/typed/seg.bin"}
 
     def test_refresh_keeps_typed_values_and_follows_the_server_elsewhere(self) -> None:
-        merged = merge(self.typed, {**BASELINE, "batch_wait_time_ms": 777}, "all")
+        merged = merge(self.typed, {**BASELINE, "batch_max_audio_seconds": 777}, "all")
         self.assertEqual(
             merged,
-            {**BASELINE, "batch_wait_time_ms": 777, "batch_max_segments": 3, "segmentation_model_path": "/typed/seg.bin"},
+            {**BASELINE, "batch_max_audio_seconds": 777, "batch_max_segments": 3, "segmentation_model_path": "/typed/seg.bin"},
         )
 
     def test_a_model_switched_elsewhere_keeps_only_service_wide_edits(self) -> None:

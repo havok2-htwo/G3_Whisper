@@ -72,7 +72,7 @@ type JobEntry = {
   finished_at?: string;
 };
 
-type BenchmarkWorkflow = "whisper_chunk_queue" | "cohere_audio_batch" | string;
+type BenchmarkWorkflow = "whisper_chunk_queue" | "cohere_v2_audio_batch" | string;
 type AuthState = "loading" | "login" | "change" | "ready";
 type HistoryActionKind = "retry" | "download";
 
@@ -122,7 +122,6 @@ const emptySettings: AdminSettings = {
   local_model_precision: "fp16",
   local_model_cache_path: "",
   transcription_language: "auto",
-  batch_wait_time_ms: 1000,
   batch_max_segments: 16,
   batch_max_audio_seconds: 60.0,
   scheduler_long_job_min_chunks: 5,
@@ -131,7 +130,6 @@ const emptySettings: AdminSettings = {
   cuda_memory_trim_after_batch: true,
   cohere_cuda_graphs: true,
   cohere_language_detection: true,
-  language_detection_model: "openai/whisper-base",
   redimnet_max_batch_size: 8,
   debug_retain_history_audio: false,
   huggingface_token: "",
@@ -274,8 +272,8 @@ function modelStatusBadge(status: string): { text: string; tone: string } {
 }
 
 function formatBackendLabel(backend: string) {
-  if (backend === "cohere_transcribe") {
-    return "Cohere";
+  if (backend === "cohere_transcribe_v2") {
+    return "Cohere 2.0";
   }
   return backend === "parakeet" ? "Parakeet (ONNX)" : "Whisper";
 }
@@ -285,8 +283,8 @@ function resolveModelPath(model: ManagedModel) {
 }
 
 function describeBenchmarkWorkflow(workflow: BenchmarkWorkflow) {
-  if (workflow === "cohere_audio_batch") {
-    return "Cohere whole-audio batch";
+  if (workflow === "cohere_v2_audio_batch") {
+    return "Cohere 2.0 whole-audio batch";
   }
   if (workflow === "parakeet_audio_batch") {
     return "Parakeet whole-audio batch";
@@ -589,7 +587,6 @@ export default function App() {
     devices: [],
     precisions: [],
     languages: [],
-    language_detection_models: [],
   });
   const [modelFields, setModelFields] = useState<Record<string, string[]>>({});
   const [serviceFields, setServiceFields] = useState<string[]>([]);
@@ -695,7 +692,7 @@ export default function App() {
       setPresetSaveName("");
       setManagedModels([]);
       setLoadedModelIdentifier(null);
-      setSettingsOptions({ models: [], devices: [], precisions: [], languages: [], language_detection_models: [] });
+      setSettingsOptions({ models: [], devices: [], precisions: [], languages: [] });
       setModelFields({});
       setServiceFields([]);
       setApiKeys(null);
@@ -2309,7 +2306,7 @@ export default function App() {
                     <h2 id="presets-title">Presets</h2>
                     <p className="hint">
                       Only presets of the active model ({activeModelOption?.label ?? DASH}) are listed. Built-in presets
-                      exist for Cohere Transcribe (by GPU memory) and Parakeet; Whisper models have none. Loading fills the
+                      exist for Cohere Transcribe 2.0 (by GPU memory) and Parakeet; Whisper models have none. Loading fills the
                       form below; Save changes applies it. A preset stores model, device, precision, batching and VRAM
                       settings only, never the cache path, the language or the Hugging Face token.
                     </p>
@@ -2418,15 +2415,6 @@ export default function App() {
                         </select>
                       </label>
                     )}
-                    {activeModelFields.includes("batch_wait_time_ms") && (
-                      <NumberField
-                        label="Batch wait time (ms)"
-                        min={0}
-                        value={settingsForm.batch_wait_time_ms}
-                        onChange={(value) => updateSetting("batch_wait_time_ms", value)}
-                        hint="How long the worker waits for more chunks before it starts a batch."
-                      />
-                    )}
                     {activeModelFields.includes("batch_max_segments") && (
                       <NumberField
                         label="Max segments per batch"
@@ -2479,24 +2467,6 @@ export default function App() {
                         </span>
                       </label>
                     )}
-                    {activeModelFields.includes("language_detection_model") && (
-                      <label>
-                        <span>Language detection model</span>
-                        <select
-                          value={settingsForm.language_detection_model}
-                          disabled={!settingsForm.cohere_language_detection}
-                          onChange={(event) => updateSetting("language_detection_model", event.target.value)}
-                        >
-                          {(settingsOptions.language_detection_models ?? []).map((option) => (
-                            <option key={option.value} value={option.value}>{option.label}</option>
-                          ))}
-                        </select>
-                        <span className="hint">
-                          Downloaded into the model cache on first use. Base is enough for most audio; Small and Large v3
-                          Turbo are steadier on very short clips for more VRAM. Applies on save, never reloads the ASR model.
-                        </span>
-                      </label>
-                    )}
                     {activeModelFields.includes("scheduler_first_chunk_fast_path") && (
                       <CheckField
                         label="First-chunk fast path"
@@ -2520,7 +2490,7 @@ export default function App() {
                         label="Detect the language (Cohere, language Auto)"
                         checked={settingsForm.cohere_language_detection}
                         onChange={(value) => updateSetting("cohere_language_detection", value)}
-                        hint="Cohere cannot detect a language itself. With Auto, a small Whisper model picks one of the 14 Cohere languages per request before transcription: per clip, per ~25 s chunk of a long file, per speaker in diarization. An explicit language (setting or request) always wins. Off, or when the detection model cannot be loaded, Auto transcribes as German."
+                        hint={"Cohere 2.0 detects the language itself but does not say which one. With Auto and this on, the model itself (no extra model) labels each clip, ~25 s chunk of a long file, speaker and turn with one of its 14 languages and cuts long files at language changes; the text is still decoded with the model's own detection, so short interjections in another language stay in that language. Results carry the labels. Off, results report \"auto\". An explicit language (setting or request) always wins."}
                       />
                     )}
                     {activeModelFields.includes("cohere_cuda_graphs") && (
@@ -2528,7 +2498,7 @@ export default function App() {
                         label="Cohere CUDA graphs"
                         checked={settingsForm.cohere_cuda_graphs}
                         onChange={(value) => updateSetting("cohere_cuda_graphs", value)}
-                        hint="Replays the Cohere encoder and greedy decoder as captured CUDA graphs: short clips run several times faster with identical transcripts, for about 0.5 GB more VRAM (hard cap 1.5 GB) and a few seconds of extra warmup. fp16/bf16 on CUDA only. Takes effect on the next model (re)load."
+                        hint="Decodes Cohere 2.0 with the server's own greedy decoder, replayed as CUDA graphs (decoder step, and the encoder for 1-2 rows): about 3-4x faster decoding than eager (short clips and live turns most), for about 0.75 GB of pinned VRAM and extra warmup at load. About 1 in 10 texts differs from eager decoding in single words, either way. CUDA only. Takes effect on the next model (re)load."
                       />
                     )}
                   </div>
@@ -2577,12 +2547,9 @@ export default function App() {
                           )}
                         </div>
                         <span className="hint">
-                          Needed for gated models such as Cohere Transcribe (the default). Accept its license on{" "}
-                          <a href="https://huggingface.co/CohereLabs/cohere-transcribe-03-2026" target="_blank" rel="noreferrer">
-                            Hugging Face
-                          </a>{" "}
-                          with the account that owns the token. The saved token is never shown again; a newly typed one is
-                          also used for downloads before you save.
+                          Optional: only needed for gated or private Hugging Face models (Cohere Transcribe 2.0 is not
+                          gated). The saved token is never shown again; a newly typed one is also used for downloads
+                          before you save.
                         </span>
                       </label>
                     )}

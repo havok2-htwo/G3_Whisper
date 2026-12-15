@@ -26,10 +26,36 @@ if not exist "%VENV_PYTHON%" (
     set "NEEDS_PY_DEPS=1"
 )
 
+REM transformers 5 (Cohere Transcribe 2.0) braucht Python >= 3.11. Eine aeltere venv wird nach
+REM "venv_py_alt_<Zeitstempel>" verschoben (nicht geloescht) und neu aufgebaut. Der Inhalt wird verschoben,
+REM nicht der Ordner: eine IDE, die "venv" als Interpreter beobachtet, sperrt den Ordner selbst.
+if exist "%VENV_PYTHON%" (
+    call "%VENV_PYTHON%" -c "import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)"
+    if errorlevel 1 (
+        for /f %%T in ('powershell -NoProfile -Command "Get-Date -Format yyyyMMdd_HHmmss"') do set "OLD_VENV_DIR=%CD%\venv_py_alt_%%T"
+        echo Die venv nutzt Python ^< 3.11. Verschiebe sie nach "!OLD_VENV_DIR!" und baue sie neu auf ...
+        powershell -NoProfile -Command "$ErrorActionPreference='Stop'; New-Item -ItemType Directory -Force -Path '!OLD_VENV_DIR!' | Out-Null; Get-ChildItem -Force -LiteralPath '%VENV_DIR%' | Move-Item -Destination '!OLD_VENV_DIR!'"
+        if errorlevel 1 (
+            echo FEHLER: Konnte die alte venv nicht verschieben. Schliesse Programme, die sie nutzen, und starte erneut.
+            pause
+            exit /b 1
+        )
+        set "NEEDS_SETUP=1"
+        set "NEEDS_PY_DEPS=1"
+    )
+)
+
 if "%NEEDS_SETUP%"=="1" (
     echo Lokale venv nicht gefunden. Setup wird gestartet...
     echo Erstelle virtuelle Umgebung in "%VENV_DIR%" ...
-    py -3.10 -m venv "%VENV_DIR%" 2>nul
+    REM Python 3.13 wie im Docker-Image; 3.12 und 3.11 gehen auch (transformers 5 braucht >= 3.11).
+    py -3.13 -m venv "%VENV_DIR%" 2>nul
+    if errorlevel 1 (
+        py -3.12 -m venv "%VENV_DIR%" 2>nul
+    )
+    if errorlevel 1 (
+        py -3.11 -m venv "%VENV_DIR%" 2>nul
+    )
     if errorlevel 1 (
         python -m venv "%VENV_DIR%"
     )

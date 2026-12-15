@@ -17,7 +17,6 @@ export type AdminSettings = {
   local_model_precision: string;
   local_model_cache_path: string;
   transcription_language: string;
-  batch_wait_time_ms: number;
   batch_max_segments: number;
   batch_max_audio_seconds: number;
   scheduler_long_job_min_chunks: number;
@@ -26,7 +25,6 @@ export type AdminSettings = {
   cuda_memory_trim_after_batch: boolean;
   cohere_cuda_graphs: boolean;
   cohere_language_detection: boolean;
-  language_detection_model: string;
   redimnet_max_batch_size: number;
   debug_retain_history_audio: boolean;
   // Masked by the server ("hf_…abcd"); the clear text never reaches the browser.
@@ -101,7 +99,6 @@ export type SettingsResponse = {
     devices: AdminOption[];
     precisions: AdminOption[];
     languages: AdminOption[];
-    language_detection_models: AdminOption[];
   };
   models: ManagedModel[];
   loaded_model_identifier: string[] | null;

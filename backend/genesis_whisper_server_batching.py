@@ -53,6 +53,8 @@ class BatchTranscriptionResult:
     batch_id: str
     # Not always the model of the key a caller submitted, see fail_over_model.
     model_id: Optional[str] = None
+    # Cohere 2.0's language logits for this item from the decoding pass itself (engine TranscribedText), else None.
+    language_logits: Optional[Any] = None
 
 
 class ModelFailoverError(RuntimeError):
@@ -178,6 +180,9 @@ class WhisperBatchManager:
     * a batch is planned only once the worker owns the GPU lock, so a job
       that arrives while the worker waits for the lock still rides in it; a
       background wait turns interactive when an interactive job arrives
+    * a batch is never held back to collect more jobs: with a free GPU a job
+      runs at once, and while the GPU is busy the jobs that arrive meanwhile
+      share the next batch
     """
 
     def __init__(self, process_batch_fn: Callable[[List[np.ndarray], Any], List[str]], gpu_lock: asyncio.Lock):
@@ -203,8 +208,8 @@ class WhisperBatchManager:
     # ------------------------------------------------------------------ lifecycle
 
     def _on_gpu_activity(self) -> None:
-        # Wake only the idle wait so it restarts its grace period; waking the
-        # batch-wait would cut a newcomer's batch window short.
+        # Wake only the idle wait so it restarts its grace period; a worker
+        # that is busy with a batch needs no wake-up.
         if self._idle_waiting:
             self._wake.set()
 
@@ -314,7 +319,7 @@ class WhisperBatchManager:
 
     def job_progress(self, request_id: str) -> tuple[int, int, bool]:
         """(outstanding chunks, live jobs, any of them started) of the jobs named ``request_id`` or
-        ``request_id#<n>`` (one request's language jobs, see submit_by_language). A finished job is gone."""
+        ``request_id#<n>`` (per-language jobs of one request, see submit_by_language). A finished job is gone."""
 
         outstanding = 0
         jobs = 0
@@ -355,7 +360,6 @@ class WhisperBatchManager:
     def _get_limits(self) -> Dict[str, Any]:
         with settings_lock:
             return {
-                "wait_time_ms": int(current_settings.get("batch_wait_time_ms", 250)),
                 "max_segments": int(current_settings.get("batch_max_segments", 16)),
                 "max_audio_seconds": float(current_settings.get("batch_max_audio_seconds", 120.0)),
                 "long_job_min_chunks": max(
@@ -508,20 +512,6 @@ class WhisperBatchManager:
         if len(plan.items) >= max(1, int(limits["max_segments"])):
             return True
         return plan.audio_seconds >= max(1.0, float(limits["max_audio_seconds"]))
-
-    def _should_batch_wait(self, plan: BatchPlan, limits: Dict[str, Any]) -> bool:
-        """Hold a not-yet-full batch briefly only when a new job just arrived.
-
-        Chunks of an already-served job are all present, so waiting for them
-        gains nothing. A fresh job, however, is often one of several live
-        requests arriving together; the short wait lets them share one batch.
-        """
-
-        if int(limits["wait_time_ms"]) <= 0:
-            return False
-        if not any(job.batch_count == 0 for job in self._eligible_jobs()):
-            return False
-        return not self._plan_is_full(plan, limits)
 
     def _build_batch_plan(self, limits: Dict[str, Any]) -> BatchPlan:
         eligible = self._eligible_jobs()
@@ -746,11 +736,6 @@ class WhisperBatchManager:
                 limits = self._get_limits()
                 self._promote_waiting(limits)
                 plan = self._build_batch_plan(limits)
-                if plan.items and self._should_batch_wait(plan, limits):
-                    self._wake.clear()
-                    await self._wait_for_wake(int(limits["wait_time_ms"]) / 1000.0)
-                    self._promote_waiting(limits)
-                    plan = self._build_batch_plan(limits)
                 if not plan.items:
                     await asyncio.sleep(0)
                     continue
@@ -788,6 +773,7 @@ class WhisperBatchManager:
                 text=text,
                 batch_id=batch_id,
                 model_id=processing_key[0] if processing_key else None,
+                language_logits=getattr(text, "language_logits", None),
             )
             job.inflight.discard(item.segment_index)
             if job not in touched:

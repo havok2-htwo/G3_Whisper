@@ -15,10 +15,10 @@ from backend import genesis_whisper_server_local_asr_engine as engine
 from backend.genesis_whisper_server_globals import current_settings
 
 WARMUP_SETTINGS = {
-    "local_model": "CohereLabs/cohere-transcribe-03-2026",
+    "local_model": "CohereLabs/cohere-transcribe-2.0",
     "local_gpu_device": "cpu",
     "local_model_cache_path": "",
-    "local_model_precision": "fp16",
+    "local_model_precision": "bf16",
     "transcription_language": "de",
 }
 
@@ -70,11 +70,11 @@ class StartupWarmupTests(unittest.TestCase):
             self._missing_sample(),
             mock.patch.object(engine, "load_local_asr_model", return_value=True) as load,
             mock.patch.object(engine, "transcribe_local_asr", return_value="") as transcribe,
-            mock.patch.object(engine, "get_cohere_inference_patch_stats", return_value=None),
+            mock.patch.object(engine, "get_cohere_v2_graph_stats", return_value=None),
         ):
             server._warmup_local_asr()
 
-        load.assert_called_once_with("CohereLabs/cohere-transcribe-03-2026", "cpu", "", "fp16")
+        load.assert_called_once_with("CohereLabs/cohere-transcribe-2.0", "cpu", "", "bf16")
         transcribe.assert_called_once()
         audio = transcribe.call_args.args[0]
         self.assertEqual(len(audio), int(server.WARMUP_SYNTHETIC_SECONDS * 16000))
@@ -96,7 +96,7 @@ class LanguageDetectionWarmupTests(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    def test_cohere_with_detection_loads_and_runs_the_detector_once(self) -> None:
+    def test_cohere_with_detection_runs_the_detector_once(self) -> None:
         with (
             mock.patch.object(lid, "load_lid_model", return_value=True) as load,
             mock.patch.object(lid, "detect_languages", return_value=[]) as detect,
@@ -114,6 +114,15 @@ class LanguageDetectionWarmupTests(unittest.TestCase):
                     server._warmup_lid()
                 load.assert_not_called()
                 current_settings.update({**WARMUP_SETTINGS, "cohere_language_detection": True})
+
+    def test_no_pass_while_the_asr_model_is_not_loaded(self) -> None:
+        # The detector is the ASR model: after a failed ASR load there is nothing to warm, and nothing is loaded here.
+        with (
+            mock.patch.dict(engine.local_model_components, {}, clear=True),
+            mock.patch.object(lid, "detect_languages") as detect,
+        ):
+            server._warmup_lid()
+        detect.assert_not_called()
 
     def test_a_detector_failure_never_escapes_the_warmup(self) -> None:
         with mock.patch.object(lid, "load_lid_model", side_effect=RuntimeError("CUDA error")):
@@ -133,20 +142,10 @@ class LanguageDetectionWarmupTests(unittest.TestCase):
             mock.patch.object(server, "reset_history_audio_store"),
             mock.patch.object(server, "WhisperBatchManager", return_value=manager),
             mock.patch.object(server, "run_blocking_gpu_phase", side_effect=phase),
-            mock.patch.object(server, "_prepare_lid", side_effect=lambda: order.append("_prepare_lid")),
         ):
             asyncio.run(server.startup_server(app))
-        # The detector's download runs before its GPU phase, on a worker thread rather than the GPU thread.
-        self.assertEqual(
-            order, ["_warmup_local_asr", "_warmup_redimnet", "_prepare_lid", "_warmup_lid", "_warmup_segmentation"]
-        )
-
-    def test_the_download_step_runs_only_where_the_detector_is_used(self) -> None:
-        with mock.patch.object(lid, "prepare_lid_model", return_value=True) as prepare:
-            server._prepare_lid()
-            current_settings["cohere_language_detection"] = False
-            server._prepare_lid()
-        prepare.assert_called_once_with()
+        # The detector is the ASR model, so its warmup has to come after the ASR load.
+        self.assertEqual(order, ["_warmup_local_asr", "_warmup_redimnet", "_warmup_lid", "_warmup_segmentation"])
 
 
 class SegmentationWarmupTests(unittest.TestCase):

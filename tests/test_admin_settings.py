@@ -63,7 +63,7 @@ class AdminSettingsTests(unittest.TestCase):
 
         partial = asyncio.run(
             endpoint(
-                admin.AdminSettingsPayload(batch_wait_time_ms=7),
+                admin.AdminSettingsPayload(batch_max_segments=7),
                 {"username": "admin"},
             )
         )
@@ -97,7 +97,7 @@ class AdminSettingsTests(unittest.TestCase):
 
         partial = asyncio.run(
             endpoint(
-                admin.AdminSettingsPayload(batch_wait_time_ms=7),
+                admin.AdminSettingsPayload(batch_max_segments=7),
                 {"username": "admin"},
             )
         )
@@ -132,43 +132,54 @@ class AdminSettingsTests(unittest.TestCase):
             self.assertFalse(response["model_reloaded"])
             apply.assert_called_once_with()
 
-            asyncio.run(endpoint(admin.AdminSettingsPayload(batch_wait_time_ms=7), self._request(), {"username": "admin"}))
+            asyncio.run(endpoint(admin.AdminSettingsPayload(batch_max_segments=7), self._request(), {"username": "admin"}))
             apply.assert_called_once_with()
 
         persisted = json.loads(self.settings_file.read_text(encoding="utf-8"))
         self.assertEqual(persisted["redimnet_max_batch_size"], 4)
 
-    def test_language_detection_settings_apply_without_reloading_the_asr_model(self) -> None:
+    def test_language_detection_switch_applies_without_reloading_or_preparing_any_model(self) -> None:
+        # The detector is the loaded Cohere 2.0 model itself: the switch is read per request, nothing is (re)loaded.
         endpoint = self._endpoint("/api/admin/settings", "PUT")
         self.assertTrue(admin.current_settings["cohere_language_detection"])
-        self.assertEqual(admin.current_settings["language_detection_model"], "openai/whisper-base")
 
         with (
             mock.patch.object(admin, "_reload_model", new=mock.AsyncMock(return_value=True)) as reload,
-            mock.patch.object(admin, "apply_lid_device_setting", return_value=True) as lid_apply,
-            mock.patch.object(admin, "apply_vid_settings", return_value=False),
-            mock.patch.object(admin, "apply_mms_device_setting", return_value=False),
+            mock.patch.object(admin, "_apply_voice_model_settings", return_value={}) as apply,
         ):
-            for payload, expected in (
-                (admin.AdminSettingsPayload(language_detection_model="openai/whisper-small"), "openai/whisper-small"),
-                # An unknown id is not an error, it falls back to the default detector.
-                (admin.AdminSettingsPayload(language_detection_model="facebook/mms-lid-126"), "openai/whisper-base"),
-            ):
-                response = asyncio.run(endpoint(payload, self._request(), {"username": "admin"}))
-                self.assertEqual(response["settings"]["language_detection_model"], expected)
-                self.assertFalse(response["model_reloaded"])
             response = asyncio.run(
                 endpoint(admin.AdminSettingsPayload(cohere_language_detection=False), self._request(), {"username": "admin"})
             )
         self.assertFalse(response["settings"]["cohere_language_detection"])
+        self.assertFalse(response["model_reloaded"])
         reload.assert_not_awaited()
-        self.assertEqual(lid_apply.call_count, 3)
-        self.assertEqual(
-            [option["value"] for option in response["options"]["language_detection_models"]],
-            ["openai/whisper-base", "openai/whisper-small", "openai/whisper-large-v3-turbo"],
-        )
+        apply.assert_not_called()
         persisted = json.loads(self.settings_file.read_text(encoding="utf-8"))
         self.assertFalse(persisted["cohere_language_detection"])
+
+    def test_the_removed_detector_choice_is_ignored_on_load_save_and_put(self) -> None:
+        self.assertNotIn("language_detection_model", storage.DEFAULT_SETTINGS)
+        self.assertNotIn("language_detection_model", admin.current_settings)
+        self.assertNotIn("language_detection_model", storage.normalize_settings({"language_detection_model": "openai/whisper-small"}))
+
+        endpoint = self._endpoint("/api/admin/settings", "PUT")
+        payload = admin.AdminSettingsPayload(language_detection_model="openai/whisper-small", batch_max_segments=7)
+        with mock.patch.object(admin, "_reload_model", new=mock.AsyncMock(return_value=True)) as reload:
+            response = asyncio.run(endpoint(payload, self._request(), {"username": "admin"}))
+        reload.assert_not_awaited()
+        self.assertEqual(response["settings"]["batch_max_segments"], 7)
+        self.assertNotIn("language_detection_model", response["settings"])
+        self.assertNotIn("language_detection_models", response["options"])
+        persisted = json.loads(self.settings_file.read_text(encoding="utf-8"))
+        self.assertNotIn("language_detection_model", persisted)
+
+        # A file written before the removal still carries the key: it loads, and the next save drops it.
+        self.settings_file.write_text(json.dumps({**persisted, "language_detection_model": "openai/whisper-small"}), encoding="utf-8")
+        loaded = storage.load_settings()
+        self.assertNotIn("language_detection_model", loaded)
+        self.assertEqual(loaded["batch_max_segments"], 7)
+        storage.save_settings(loaded)
+        self.assertNotIn("language_detection_model", json.loads(self.settings_file.read_text(encoding="utf-8")))
 
     def test_language_detection_switch_is_a_strict_boolean(self) -> None:
         self.assertTrue(storage.normalize_settings({"cohere_language_detection": "false"})["cohere_language_detection"])
@@ -224,7 +235,7 @@ class AdminSettingsTests(unittest.TestCase):
 
         partial = asyncio.run(
             endpoint(
-                admin.AdminSettingsPayload(batch_wait_time_ms=7),
+                admin.AdminSettingsPayload(batch_max_segments=7),
                 {"username": "admin"},
             )
         )
@@ -278,7 +289,7 @@ class AdminSettingsTests(unittest.TestCase):
                 response = client.put(
                     "/api/admin/settings",
                     json={
-                        "batch_wait_time_ms": 321,
+                        "batch_max_segments": 321,
                         "diarization_engine": "dia",
                         "dia_server_base_url": "http://saved-dia:7864",
                         "dia_api_key": "legacy-secret",
@@ -289,9 +300,9 @@ class AdminSettingsTests(unittest.TestCase):
 
         self.assertEqual(response.status_code, 200, response.text)
         # Counter-check: the rest of the same PUT is applied, so the request was not dropped as a whole.
-        self.assertEqual(admin.current_settings["batch_wait_time_ms"], 321)
+        self.assertEqual(admin.current_settings["batch_max_segments"], 321)
         persisted = json.loads(self.settings_file.read_text(encoding="utf-8"))
-        self.assertEqual(persisted["batch_wait_time_ms"], 321)
+        self.assertEqual(persisted["batch_max_segments"], 321)
         for key in LEGACY_DIA_KEYS:
             with self.subTest(key=key):
                 self.assertNotIn(key, admin.current_settings)
@@ -330,7 +341,7 @@ class AdminSettingsTests(unittest.TestCase):
     def test_old_settings_file_with_dia_keys_loads_and_the_next_save_drops_them(self) -> None:
         legacy = {
             **{key: value for key, value in storage.DEFAULT_SETTINGS.items() if key != "model_profiles"},
-            "batch_wait_time_ms": 432,
+            "batch_max_segments": 432,
             "speaker_turns_enabled": False,
             "diarization_engine": "dia",
             "dia_server_base_url": "http://x:7864",
@@ -341,26 +352,26 @@ class AdminSettingsTests(unittest.TestCase):
         loaded = storage.load_settings()
 
         # Counter-check: the file was really read (non-default values survive), not replaced by the defaults.
-        self.assertEqual(loaded["batch_wait_time_ms"], 432)
+        self.assertEqual(loaded["batch_max_segments"], 432)
         self.assertIs(loaded["speaker_turns_enabled"], False)
         for key in LEGACY_DIA_KEYS:
             self.assertNotIn(key, loaded)
         storage.save_settings(loaded)
         persisted = json.loads(self.settings_file.read_text(encoding="utf-8"))
-        self.assertEqual(persisted["batch_wait_time_ms"], 432)
+        self.assertEqual(persisted["batch_max_segments"], 432)
         for key in LEGACY_DIA_KEYS:
             self.assertNotIn(key, persisted)
 
     def test_seed_file_ignores_dia_keys(self) -> None:
         seed_file = Path(self.temp_dir.name) / "settings.seed.json"
         seed_file.write_text(
-            json.dumps({"batch_wait_time_ms": 77, "diarization_engine": "dia", "dia_server_base_url": "http://dia:7864"}),
+            json.dumps({"batch_max_segments": 77, "diarization_engine": "dia", "dia_server_base_url": "http://dia:7864"}),
             encoding="utf-8",
         )
         with mock.patch.object(storage, "SETTINGS_SEED_FILE", str(seed_file)):
             seed = storage.load_settings_seed()
 
-        self.assertEqual(seed, {"batch_wait_time_ms": 77})
+        self.assertEqual(seed, {"batch_max_segments": 77})
 
     def test_dia_environment_variables_are_ignored(self) -> None:
         baseline = storage.normalize_settings(dict(storage.DEFAULT_SETTINGS))

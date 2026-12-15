@@ -32,7 +32,6 @@ KEY = ("model", "cpu", "cache", "de", "fp32")
 OTHER_KEY = ("model", "cpu", "cache", "en", "fp32")
 
 SCHEDULER_TEST_SETTINGS = {
-    "batch_wait_time_ms": 0,
     "batch_max_segments": 16,
     "batch_max_audio_seconds": 1000.0,
     "scheduler_long_job_min_chunks": 5,
@@ -228,16 +227,48 @@ class FairSchedulingTests(_SchedulerTestCase):
         self.assertEqual(len(await a_task), 3)
         self.assertEqual(len(await b_task), 3)
 
-    async def test_batch_wait_lets_simultaneous_newcomers_share_one_batch(self) -> None:
-        self.set_settings(batch_wait_time_ms=150)
+    async def test_a_lone_job_runs_at_once_and_jobs_arriving_meanwhile_share_the_next_batch(self) -> None:
+        # No batch is held back to collect more jobs; batches form while the GPU is busy.
+        first = self.submit("s1", 1)
+        await self.scenario.wait_for_batches(1)
+        self.assertEqual(self.scenario.batches, [["s1"]])
+
+        second = self.submit("s2", 1)
+        await self.settle()
+        third = self.submit("s3", 1)
+        await self.settle()
+        self.assertEqual(self.scenario.batches, [["s1"]])
+        await self.scenario.drain(first, second, third)
+
+        self.assertEqual(self.scenario.batches, [["s1"], ["s2", "s3"]])
+
+    async def test_two_jobs_submitted_while_the_gpu_lock_is_held_share_one_batch(self) -> None:
+        # The worker plans the batch again once it owns the lock, so the second job is not left for the next round.
         self.scenario.manual = False
+        lock = asyncio.Lock()
+        await self.manager.stop()
+        self.manager = WhisperBatchManager(self.scenario.process, lock)
+        await self.manager.start()
+        await lock.acquire()
         first = self.submit("s1", 1)
         await self.settle()
-        await asyncio.sleep(0.02)
         second = self.submit("s2", 1)
+        await self.settle()
+        self.assertEqual(self.scenario.batches, [])
+        lock.release()
         await self.scenario.drain(first, second)
 
-        self.assertEqual(self.scenario.batches[0], ["s1", "s2"])
+        self.assertEqual(self.scenario.batches, [["s1", "s2"]])
+
+    async def test_the_scheduler_has_no_batch_wait(self) -> None:
+        self.assertNotIn("wait_time_ms", self.manager._get_limits())
+        self.assertFalse(hasattr(self.manager, "_should_batch_wait"))
+        # A value left in the settings by an old file changes nothing: a lone job still runs at once.
+        self.set_settings(batch_wait_time_ms=5000)
+        self.scenario.manual = False
+        task = self.submit("s1", 1)
+        await asyncio.wait_for(task, timeout=1.0)
+        self.assertEqual(self.scenario.batches, [["s1"]])
 
     async def test_audio_budget_limits_a_batch_but_always_admits_one_chunk(self) -> None:
         self.set_settings(batch_max_audio_seconds=2.5, scheduler_first_chunk_fast_path=False)
@@ -589,7 +620,7 @@ class SharedSchedulerPathTests(unittest.TestCase):
         batch_manager = SimpleNamespace(submit_job=mock.AsyncMock(return_value=results))
         app = self._legacy_app(batch_manager)
         settings = {
-            "local_model": "CohereLabs/cohere-transcribe-03-2026",
+            "local_model": "CohereLabs/cohere-transcribe-2.0",
             "local_gpu_device": "cpu",
             "local_model_cache_path": "",
             "transcription_language": "de",
@@ -623,7 +654,7 @@ class SharedSchedulerPathTests(unittest.TestCase):
         audio = np.full(16000 * 5, 0.1, dtype=np.float32)
         detected = lid.LidResult("fr", 0.95, {code: (0.95 if code == "fr" else 0.05 / 13) for code in lid.COHERE_LANGUAGE_CODES})
         settings = {
-            "local_model": "CohereLabs/cohere-transcribe-03-2026",
+            "local_model": "CohereLabs/cohere-transcribe-2.0",
             "local_gpu_device": "cpu",
             "local_model_cache_path": "",
             "transcription_language": "auto",
@@ -642,13 +673,13 @@ class SharedSchedulerPathTests(unittest.TestCase):
                     mock.patch.object(legacy_api, "log_transcription") as log_transcription,
                     mock.patch.object(legacy_api, "append_history_entry"),
                     mock.patch.object(lid, "detect_languages", return_value=[detected]),
-                    mock.patch.object(lid, "prepare_lid_model", return_value=True),
                 ):
                     with TestClient(self._legacy_app(batch_manager)) as client:
                         response = client.post(endpoint, files={"file": ("fr.wav", b"fixture", "audio/wav")}, data=form)
 
                 self.assertEqual(response.status_code, 200, response.text)
-                self.assertEqual(batch_manager.submit_job.await_args.args[2][3], "fr")
+                # The detected language is the label; the model decodes with its own identification ("auto").
+                self.assertEqual(batch_manager.submit_job.await_args.args[2][3], "auto")
                 self.assertEqual(response.json()["language"], "fr")
                 self.assertEqual(log_transcription.call_args.args[0]["transcription_language"], "fr")
 
@@ -656,7 +687,7 @@ class SharedSchedulerPathTests(unittest.TestCase):
     def test_legacy_long_cohere_auto_audio_is_cut_per_detected_piece_language(self) -> None:
         from backend import genesis_whisper_server_lid as lid
 
-        # 70-82 s German, 82.5-94 s English: one superchunk before, now two jobs in chunk order.
+        # 70-82 s German, 82.5-94 s English: one superchunk without detection, two with it (no chunk mixes languages).
         regions = [(1.0, 24.0), (30.0, 52.0), (70.0, 82.0), (82.5, 94.0)]
         audio = np.zeros(16000 * 100, dtype=np.float32)
         for start, end in regions:
@@ -672,7 +703,7 @@ class SharedSchedulerPathTests(unittest.TestCase):
             return [SimpleNamespace(text=f"{key[3]}{index}", batch_id=f"batch-{key[3]}") for index in range(len(segments))]
 
         settings = {
-            "local_model": "CohereLabs/cohere-transcribe-03-2026",
+            "local_model": "CohereLabs/cohere-transcribe-2.0",
             "local_gpu_device": "cpu",
             "local_model_cache_path": "",
             "transcription_language": "auto",
@@ -690,19 +721,19 @@ class SharedSchedulerPathTests(unittest.TestCase):
                     mock.patch.object(legacy_api, "append_history_entry"),
                     mock.patch.object(lid, "superchunk_speech_regions", return_value=regions),
                     mock.patch.object(lid, "detect_languages", side_effect=detect) as detector,
-                    mock.patch.object(lid, "prepare_lid_model", return_value=True),
                 ):
                     with TestClient(self._legacy_app(batch_manager)) as client:
                         response = client.post(endpoint, files={"file": ("mixed.wav", b"fixture", "audio/wav")}, data=form)
 
                 self.assertEqual(response.status_code, 200, response.text)
                 detector.assert_called_once()  # one detection pass, no second per-item pass
+                # One job for all four chunks: Cohere 2.0 is not prompted with the detected languages.
                 self.assertEqual(
-                    sorted((call.args[2][3], len(call.args[0])) for call in batch_manager.submit_job.await_args_list),
-                    [("de", 3), ("en", 1)],
+                    [(call.args[2][3], len(call.args[0])) for call in batch_manager.submit_job.await_args_list],
+                    [("auto", 4)],
                 )
                 text = response.json().get("transcription", response.json().get("text"))
-                self.assertEqual(text, "de0 de1 de2 en0")
+                self.assertEqual(text, "auto0 auto1 auto2 auto3")
                 self.assertEqual(log_transcription.call_args.args[0]["segment_count"], 4)
                 self.assertEqual(log_transcription.call_args.args[0]["transcription_language"], "de")
 
@@ -734,7 +765,7 @@ class SharedSchedulerAsyncPathTests(unittest.IsolatedAsyncioTestCase):
         results = [SimpleNamespace(text=f"C {index}", batch_id="batch") for index in range(len(segments))]
         manager = SimpleNamespace(submit_job=mock.AsyncMock(return_value=results))
         request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(whisper_batch_manager=manager)))
-        processing_key = ("CohereLabs/cohere-transcribe-03-2026", "cpu", "", "de", "fp16")
+        processing_key = ("CohereLabs/cohere-transcribe-2.0", "cpu", "", "de", "fp16")
 
         with (
             mock.patch.object(v2, "_processing_key", return_value=processing_key),

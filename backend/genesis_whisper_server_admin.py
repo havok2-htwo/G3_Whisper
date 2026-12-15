@@ -44,13 +44,13 @@ from .genesis_whisper_server_globals import (
     history_lock,
     is_local_model_loaded,
     local_model_components,
-    LANGUAGE_DETECTION_MODEL_OPTIONS,
     LOCAL_ASR_MODEL_MAP,
+    migrate_legacy_model_id,
     SUPPORTED_LANGUAGE_OPTIONS,
     SUPPORTED_MODEL_PRECISION_OPTIONS,
     settings_lock,
     transcription_history,
-    uses_cohere_backend,
+    uses_cohere_v2_backend,
     uses_parakeet_backend,
     uses_whole_audio_backend,
 )
@@ -89,7 +89,6 @@ from .genesis_whisper_server_storage import (
     save_settings,
     with_model_profiles,
 )
-from .genesis_whisper_server_lid import apply_lid_device_setting, configured_lid_model, lid_status
 from .genesis_whisper_server_segmentation import apply_segmentation_settings
 from .genesis_whisper_server_vid import apply_vid_settings
 from .genesis_whisper_server_wxc import apply_mms_device_setting
@@ -113,7 +112,6 @@ class AdminSettingsPayload(BaseModel):
     local_model_precision: str | None = None
     local_model_cache_path: str | None = None
     transcription_language: str | None = None
-    batch_wait_time_ms: int | None = None
     batch_max_segments: int | None = None
     batch_max_audio_seconds: float | None = None
     scheduler_long_job_min_chunks: int | None = None
@@ -122,14 +120,13 @@ class AdminSettingsPayload(BaseModel):
     cuda_memory_trim_after_batch: bool | None = None
     cohere_cuda_graphs: bool | None = None
     cohere_language_detection: StrictBool | None = None
-    language_detection_model: str | None = None
     redimnet_max_batch_size: int | None = None
     debug_retain_history_audio: StrictBool | None = None
     # Empty or the masked value from GET keeps the saved token; huggingface_token_clear=true removes it.
     huggingface_token: str | None = None
     huggingface_token_clear: StrictBool | None = None
     # No extra="forbid": keys of older clients (e.g. the removed diarization_engine / dia_server_base_url /
-    # dia_api_key) are accepted and ignored.
+    # dia_api_key / language_detection_model / batch_wait_time_ms) are accepted and ignored.
     segmentation_model_path: str | None = None
     speaker_turns_enabled: StrictBool | None = None
 
@@ -267,15 +264,11 @@ def _settings_options() -> Dict[str, List[Dict[str, Any]]]:
     ]
     languages = [{"label": label, "value": value} for label, value in SUPPORTED_LANGUAGE_OPTIONS.items()]
     precisions = [{"label": label, "value": value} for label, value in SUPPORTED_MODEL_PRECISION_OPTIONS.items()]
-    language_detection_models = [
-        {"label": label, "value": value} for label, value in LANGUAGE_DETECTION_MODEL_OPTIONS.items()
-    ]
     return {
         "models": models,
         "devices": devices,
         "languages": languages,
         "precisions": precisions,
-        "language_detection_models": language_detection_models,
     }
 
 
@@ -373,12 +366,14 @@ async def _load_model_or_error(request: Request, settings_snapshot: Dict[str, An
 
 
 def _apply_voice_model_settings() -> Dict[str, bool]:
-    """Move/re-warm the loaded ReDimNet, MMS_FA and language detection models for the saved settings (GPU thread)."""
+    """Move/re-warm the loaded ReDimNet, MMS_FA and segmentation models for the saved settings (GPU thread).
+
+    Language detection has nothing to follow: it runs on the weights of the ASR model.
+    """
 
     return {
         "redimnet": apply_vid_settings(),
         "mms_fa": apply_mms_device_setting(),
-        "language_detection": apply_lid_device_setting(),
         "segmentation": apply_segmentation_settings(),
     }
 
@@ -388,29 +383,19 @@ async def _reprepare_voice_models(
     previous_settings: Dict[str, Any],
     saved_settings: Dict[str, Any],
 ) -> None:
-    """ReDimNet, MMS_FA and the language detection model follow local_gpu_device, ReDimNet also its max batch,
-    the detector its model choice, its switch and the ASR model (only Cohere uses it). Re-prepare loaded models
-    now, so the old card / the larger bucket pool / a replaced or unused detector is released and the next
-    request is warm. None of these reloads the ASR model."""
+    """ReDimNet, MMS_FA and the segmentation model follow local_gpu_device, ReDimNet also its max batch, the
+    segmentation its checkpoint path and switch. Re-prepare loaded models now, so the old card / the larger bucket
+    pool is released and the next request is warm. None of these reloads the ASR model."""
 
     voice_settings_changed = any(
         previous_settings.get(key) != saved_settings.get(key)
         for key in (
             "local_gpu_device",
             "redimnet_max_batch_size",
-            "language_detection_model",
-            "cohere_language_detection",
             "segmentation_model_path",
             "speaker_turns_enabled",
         )
     )
-    # Leaving Cohere makes a resident detector dead weight next to the new ASR model (up to 1.6 GB with turbo).
-    detector_unused = (
-        previous_settings.get("local_model") != saved_settings.get("local_model")
-        and not uses_cohere_backend(str(saved_settings.get("local_model") or ""))
-        and lid_status()["loaded"]
-    )
-    voice_settings_changed = voice_settings_changed or detector_unused
     if not voice_settings_changed:
         return
     try:
@@ -481,8 +466,8 @@ def _read_peak_vram_metrics(cuda_index: int | None) -> Dict[str, float | None]:
 def _benchmark_workflow(model_id: str) -> str:
     if uses_parakeet_backend(model_id):
         return "parakeet_audio_batch"
-    if uses_cohere_backend(model_id):
-        return "cohere_audio_batch"
+    if uses_cohere_v2_backend(model_id):
+        return "cohere_v2_audio_batch"
     return "whisper_chunk_queue"
 
 
@@ -702,7 +687,10 @@ def create_admin_api(app: FastAPI) -> FastAPI:
         else:
             payload_data = payload.dict(exclude_unset=True, exclude_none=True)
 
+        # A form loaded before the predecessor model was removed still names it; it means the model that replaced it.
         expected_local_model = payload_data.pop("expected_local_model", None)
+        if expected_local_model is not None:
+            expected_local_model = migrate_legacy_model_id(expected_local_model)
         _apply_token_update(payload_data)
 
         with settings_lock:
@@ -769,7 +757,7 @@ def create_admin_api(app: FastAPI) -> FastAPI:
         request: Request,
         _: dict[str, str] = Depends(require_admin),
     ):
-        model_id = payload.model_id
+        model_id = migrate_legacy_model_id(payload.model_id)
         if model_id not in LOCAL_ASR_MODEL_MAP.values():
             raise HTTPException(status_code=400, detail=f"Unsupported model id '{model_id}'.")
         if model_select_lock.locked():
@@ -850,7 +838,7 @@ def create_admin_api(app: FastAPI) -> FastAPI:
     async def admin_download_model(payload: AdminModelActionPayload, _: dict[str, str] = Depends(require_admin)):
         try:
             job = queue_model_download(
-                payload.model_id,
+                migrate_legacy_model_id(payload.model_id),
                 _effective_model_storage_path(payload.storage_path),
                 payload.huggingface_token,
             )
@@ -872,16 +860,7 @@ def create_admin_api(app: FastAPI) -> FastAPI:
                 status_code=409,
                 detail=f"Model '{payload.model_id}' is the active model. Select another model before deleting it.",
             )
-        # openai/whisper-base is an ASR entry too; deleting the detector's files would only show after a restart,
-        # as a fresh download or, offline, as Cohere + "auto" silently staying on the fallback language.
-        if settings_snapshot.get("cohere_language_detection", True) is True and payload.model_id == configured_lid_model():
-            raise HTTPException(
-                status_code=409,
-                detail=(
-                    f"Model '{payload.model_id}' is the language detection model. Choose another detection model "
-                    "or switch language detection off before deleting it."
-                ),
-            )
+        # No migrate_legacy_model_id here: a request to delete the removed model must not delete its successor.
         try:
             result = delete_model_cache(payload.model_id, _effective_model_storage_path(payload.storage_path))
         except ValueError as exc:

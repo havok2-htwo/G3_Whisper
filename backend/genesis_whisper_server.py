@@ -1,7 +1,6 @@
 # genesis_whisper_server.py
 # Entry point of the G3 Whisper server.
 
-import asyncio
 import sys
 from contextlib import asynccontextmanager
 from pathlib import Path, PurePosixPath
@@ -63,7 +62,7 @@ def _warmup_local_asr() -> None:
     try:
         from .genesis_whisper_server_gpu import shared_gpu_lease
         from .genesis_whisper_server_local_asr_engine import (
-            get_cohere_inference_patch_stats,
+            get_cohere_v2_graph_stats,
             load_local_asr_model,
             transcribe_local_asr,
         )
@@ -86,14 +85,12 @@ def _warmup_local_asr() -> None:
 
             text = transcribe_local_asr(audio, language=language)
         print(f"[WARMUP] fertig. Beispiel-Transkript: {str(text)[:80]!r}", file=sys.stderr)
-        # Die CUDA-Graphen (Decoder B=1/2/4, Encoder B=1 alle Frame-Buckets) werden bereits in
-        # load_local_asr_model auf diesem GPU-Thread gecaptured; hier nur der Status.
-        graph_stats = get_cohere_inference_patch_stats()
+        # The CUDA graphs are captured in load_local_asr_model on this GPU thread; this only reports them.
+        graph_stats = get_cohere_v2_graph_stats()
         if graph_stats and graph_stats.get("graphs"):
             print(
                 f"[WARMUP] Cohere CUDA-Graphs: {graph_stats['graphs']} Graphen, "
-                f"{graph_stats['graph_memory_mb']} MB, Replays Encoder/Decoder "
-                f"{graph_stats['encoder_graph']}/{graph_stats['decoder_graph']}.",
+                f"{graph_stats['graph_memory_mb']} MB, Replays {graph_stats.get('replays', 0)}.",
                 file=sys.stderr,
             )
     except Exception as exc:
@@ -130,44 +127,36 @@ def _warmup_redimnet() -> None:
 
 
 def _lid_warmup_wanted() -> bool:
-    """Only Cohere needs detection (Whisper detects itself, Parakeet ignores the language), and only while
-    cohere_language_detection is on."""
+    """Only Cohere 2.0 runs detection (Whisper detects itself, Parakeet ignores the language), and only while
+    cohere_language_detection is on. It is its own detector: the warmup primes its language-slot pass."""
 
-    from .genesis_whisper_server_globals import cohere_language_detection_enabled, uses_cohere_backend
+    from .genesis_whisper_server_globals import cohere_language_detection_enabled, uses_language_detection_backend
 
-    return uses_cohere_backend(str(current_settings.get("local_model") or "")) and cohere_language_detection_enabled()
-
-
-def _prepare_lid() -> None:
-    """Download the detector before its GPU warmup (worker thread): no GPU lock or lease is held meanwhile."""
-
-    try:
-        from .genesis_whisper_server_lid import prepare_lid_model
-
-        if _lid_warmup_wanted():
-            prepare_lid_model()
-    except Exception as exc:
-        print(f"[WARMUP-LID] Download fehlgeschlagen ({type(exc).__name__}: {exc}).", file=sys.stderr)
+    return (
+        uses_language_detection_backend(str(current_settings.get("local_model") or ""))
+        and cohere_language_detection_enabled()
+    )
 
 
 def _warmup_lid() -> None:
-    """Eager-load the language detection model and run it once, only where requests will use it.
+    """Run the language detection once, only where requests will use it.
 
-    Best-effort like the other warmups: a failure leaves the lazy load (and the COHERE_FALLBACK_LANGUAGE
-    fallback) in place. It loads only what ``_prepare_lid`` put on disk.
+    The detector is the ASR model the ASR warmup just loaded, so nothing is loaded here: one pass primes the
+    kernels of its language-slot step. Best-effort like the other warmups: after a failure the first request
+    pays for that pass (or labels with COHERE_FALLBACK_LANGUAGE while the model is not loaded).
     """
 
     try:
-        from .genesis_whisper_server_globals import uses_cohere_backend
+        from .genesis_whisper_server_globals import uses_language_detection_backend
         from .genesis_whisper_server_lid import configured_lid_model, detect_languages, load_lid_model
 
         if not _lid_warmup_wanted():
-            if uses_cohere_backend(str(current_settings.get("local_model") or "")):
+            if uses_language_detection_backend(str(current_settings.get("local_model") or "")):
                 print("[WARMUP-LID] Spracherkennung abgeschaltet -> uebersprungen.", file=sys.stderr)
             return
-        print(f"[WARMUP-LID] Lade Spracherkennung '{configured_lid_model()}' ...", file=sys.stderr)
+        print(f"[WARMUP-LID] Waerme Spracherkennung mit '{configured_lid_model()}' ...", file=sys.stderr)
         if not load_lid_model():
-            print("[WARMUP-LID] Spracherkennung nicht verfuegbar; lazy Retry bleibt aktiv.", file=sys.stderr)
+            print("[WARMUP-LID] Spracherkennung nicht verfuegbar: ASR-Modell ist nicht geladen.", file=sys.stderr)
             return
         detect_languages([_synthetic_warmup_audio()])
         print("[WARMUP-LID] Spracherkennung ist bereit.", file=sys.stderr)
@@ -227,9 +216,7 @@ async def startup_server(app: FastAPI):
     # warm; the allocator pool its warmup reserved (2.8 GB at batch 8) is released
     # by the batch worker's idle trim 5 s later, like after every other GPU phase.
     await run_blocking_gpu_phase(_warmup_redimnet)
-    # The language detector (about 0.15 GB with whisper-base) comes last, after the ASR trim like ReDimNet.
-    # Its first download runs on a worker thread first, so the GPU phase only loads from disk.
-    await asyncio.to_thread(_prepare_lid)
+    # Language detection runs on the loaded ASR model (no weights of its own); one pass after the ASR trim.
     await run_blocking_gpu_phase(_warmup_lid)
     # seg-3.0 (about 6 MB of weights) and the 1.5 s ReDimNet buckets last; the idle trim releases their pool.
     await run_blocking_gpu_phase(_warmup_segmentation)

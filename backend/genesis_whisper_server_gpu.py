@@ -11,7 +11,7 @@ from contextvars import ContextVar
 from functools import partial
 from pathlib import Path
 from typing import Iterator
-from typing import Any, Callable, Deque, Dict, List, Sequence, TypeVar
+from typing import Any, Callable, Deque, Dict, List, Sequence, TypeVar, Union
 
 from . import genesis_whisper_server_progress as progress
 
@@ -214,10 +214,12 @@ async def run_sliced_gpu_phase(
     lock: asyncio.Lock,
     items: Sequence[Any],
     function: Callable[..., T],
-    slice_size: int,
+    slice_size: Union[int, Sequence[int]],
     *args: Any,
 ) -> List[T]:
     """Run ``function(items[i:i+slice_size], *args)`` per slice, each under the lock.
+
+    ``slice_size`` may also be the sizes of the consecutive slices (their sum covers the items).
 
     A long recording's alignment, speaker-cloud or verification phase used to be
     one lock hold of up to minutes, during which no live request could reach
@@ -226,13 +228,22 @@ async def run_sliced_gpu_phase(
     live request for longer than one slice. Results keep slice order.
     """
 
-    slice_size = max(1, int(slice_size))
+    if isinstance(slice_size, int):
+        slice_size = max(1, int(slice_size))
+        sizes = [slice_size] * ((len(items) + slice_size - 1) // slice_size)
+    else:
+        sizes = [max(1, int(size)) for size in slice_size]
+        if sum(sizes) < len(items):
+            sizes.append(len(items) - sum(sizes))
+    starts = [sum(sizes[:index]) for index in range(len(sizes))]
     results: List[T] = []
     # Progress of the request this phase belongs to (docs/254): one unit per item, and the wait for a lock someone
     # else holds is reported as waiting. Both are no-ops outside a tracked request.
     progress.add_units(total=len(items))
-    for start in range(0, len(items), slice_size):
-        part = items[start : start + slice_size]
+    for start, size in zip(starts, sizes):
+        part = items[start : start + size]
+        if not part:
+            break
         locked = getattr(lock, "locked", None)
         wait = progress.begin_gpu_wait() if callable(locked) and locked() else None
         try:

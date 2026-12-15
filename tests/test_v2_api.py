@@ -1294,7 +1294,7 @@ class V2DiarizationAssemblyTests(unittest.TestCase):
 
 
 
-COHERE = "CohereLabs/cohere-transcribe-03-2026"
+COHERE = "CohereLabs/cohere-transcribe-2.0"
 WHISPER_TURBO = "openai/whisper-large-v3-turbo"
 
 
@@ -1315,15 +1315,8 @@ def _lid_settings(**values) -> dict:
         "transcription_language": "auto",
         "local_model_precision": "fp16",
         "cohere_language_detection": True,
-        "language_detection_model": "openai/whisper-base",
         **values,
     }
-
-
-def _patch_lid_download(case: unittest.TestCase) -> None:
-    patcher = mock.patch.object(lid, "prepare_lid_model", return_value=True)
-    patcher.start()
-    case.addCleanup(patcher.stop)
 
 
 class _TextPerChunkManager:
@@ -1338,10 +1331,9 @@ class _TextPerChunkManager:
 
 
 class TranscriptLanguageDetectionTests(unittest.TestCase):
-    """Cohere + effective "auto": detect before ASR, submit with the detected language, echo what ran."""
+    """Cohere 2.0 + effective "auto": detect before ASR, label with the detected language, decode with "auto"."""
 
     def setUp(self) -> None:
-        _patch_lid_download(self)
         self.manager = _TextPerChunkManager()
         self.app = _CapturingApp()
         self.app.state.whisper_batch_manager = self.manager
@@ -1355,19 +1347,20 @@ class TranscriptLanguageDetectionTests(unittest.TestCase):
     def transcribe(self, audio, language=None):
         return asyncio.run(v2._transcribe_audio(self.request, audio, language))
 
-    def test_cohere_auto_submits_the_detected_language(self) -> None:
+    def test_cohere_auto_reports_the_detected_language_and_decodes_with_its_own_detection(self) -> None:
         audio = np.full(16000 * 8, 0.1, dtype=np.float32)
         with self.settings(), mock.patch.object(lid, "detect_languages", return_value=[_lid_result("en")]) as detect:
             text, _, _, _, decision = self.transcribe(audio)
 
         detect.assert_called_once()
         [(segments, key)] = self.manager.calls
-        self.assertEqual(key[3], "en")
-        self.assertEqual(text, "en0")
+        # The detected language is the label; the model is not prompted with it (COHERE_V2_PROMPT_DETECTED_LANGUAGE).
+        self.assertEqual(key[3], "auto")
+        self.assertEqual(text, "auto0")
         self.assertEqual((decision.language, decision.source), ("en", "detected"))
         self.assertEqual(
             decision.detection_block(),
-            {"model": "openai/whisper-base", "source": "detected", "languages": {"en": 8.0}},
+            {"model": COHERE, "source": "detected", "languages": {"en": 8.0}},
         )
 
     def test_an_explicit_language_skips_detection(self) -> None:
@@ -1384,7 +1377,7 @@ class TranscriptLanguageDetectionTests(unittest.TestCase):
 
     def test_non_cohere_and_detection_off_never_detect(self) -> None:
         audio = np.full(16000 * 8, 0.1, dtype=np.float32)
-        for settings, applied in (({"local_model": WHISPER_TURBO}, "auto"), ({"cohere_language_detection": False}, "de")):
+        for settings in ({"local_model": WHISPER_TURBO}, {"cohere_language_detection": False}):
             with self.subTest(settings=settings):
                 self.manager.calls.clear()
                 with (
@@ -1394,9 +1387,10 @@ class TranscriptLanguageDetectionTests(unittest.TestCase):
                 ):
                     _, _, _, _, decision = self.transcribe(audio)
                 detect.assert_not_called()
-                # Whisper detects itself; Cohere without detection keeps the engine's de fallback.
+                # Whisper and Cohere 2.0 both identify the language themselves; without detection nothing names it.
                 self.assertEqual(self.manager.calls[0][1][3], "auto")
-                self.assertEqual(decision.language, applied)
+                self.assertEqual(decision.language, "auto")
+                self.assertIsNone(decision.detection_block())
 
     def test_endpoint_echoes_the_applied_language_and_the_detection_block(self) -> None:
         audio = np.full(16000 * 6, 0.1, dtype=np.float32)
@@ -1419,19 +1413,21 @@ class TranscriptLanguageDetectionTests(unittest.TestCase):
         self.assertEqual(payload["models"]["asr"]["language"], "pl")
         self.assertEqual(
             payload["models"]["asr"]["language_detection"],
-            {"model": "openai/whisper-base", "source": "detected", "languages": {"pl": 6.0}},
+            {"model": COHERE, "source": "detected", "languages": {"pl": 6.0}},
         )
         self.assertEqual(payload["result"]["transcript"]["language"], "pl")
         self.assertIn("language_detection", payload["timings_ms"])
 
-    def test_unavailable_detection_transcribes_german_and_warns(self) -> None:
+    def test_unavailable_detection_labels_german_and_warns(self) -> None:
         audio = np.full(16000 * 6, 0.1, dtype=np.float32)
-        failure = lid.LanguageDetectionUnavailable("Language detection model 'openai/whisper-base' is unavailable")
+        failure = lid.LanguageDetectionUnavailable("Language detection is unavailable: Cohere Transcribe 2.0 is not loaded (yet).")
         with self.settings(), mock.patch.object(lid, "detect_languages", side_effect=failure):
             _, _, _, _, decision = self.transcribe(audio)
-        self.assertEqual(self.manager.calls[0][1][3], "de")
+        # Only the label falls back: the text is still decoded with the model's own identification.
+        self.assertEqual(self.manager.calls[0][1][3], "auto")
         self.assertEqual((decision.language, decision.source), ("de", "fallback"))
         self.assertEqual(decision.warnings[0]["code"], "LANGUAGE_DETECTION_UNAVAILABLE")
+        self.assertTrue(decision.warnings[0]["message"].endswith("Language labels fall back to 'de'."))
 
 
 class DiarizationLanguageDetectionTests(unittest.TestCase):
@@ -1443,10 +1439,8 @@ class DiarizationLanguageDetectionTests(unittest.TestCase):
         {"start_ms": 12000, "end_ms": 18000, "speaker_id": "SPEAKER_A"},
     ]
 
-    def setUp(self) -> None:
-        _patch_lid_download(self)
-
     def run_diarization(self, detected, *, pipeline="turns", settings=None, language=None):
+        """``detected``: the result of every window of SPEAKER_A, then of SPEAKER_B (pooled and per turn)."""
         clouds = {
             "SPEAKER_A": _ready_cloud("SPEAKER_A", _vector(0)),
             "SPEAKER_B": _ready_cloud("SPEAKER_B", _vector(1)),
@@ -1460,13 +1454,21 @@ class DiarizationLanguageDetectionTests(unittest.TestCase):
         self.manager = _TextPerChunkManager()
         app = _CapturingApp()
         app.state.whisper_batch_manager = self.manager
-        audio = np.full(16000 * 18, 0.1, dtype=np.float32)
+        # SPEAKER_A speaks at level 0.1, SPEAKER_B at 0.2: the fake detector tells their windows apart by it.
+        audio = _audio_with_levels(18, [(0, 6, 0.1), (6, 12, 0.2), (12, 18, 0.1)])
+        original_spans = v2._speaker_lid_spans
+
+        def detect_by_speaker(windows):
+            return [detected[0] if float(np.mean(window)) < 0.15 else detected[1] for window in windows]
+
         with (
             mock.patch.dict(v2.current_settings, _lid_settings(**(settings or {})), clear=True),
             mock.patch.object(v2, "run_local_diarization", new=mock.AsyncMock(return_value=diarization_payload)),
             mock.patch.object(v2, "silero_frame_probs", side_effect=_silent_frame_probs),
             mock.patch.object(v2, "_extract_speaker_clouds", new=mock.AsyncMock(return_value=clouds)),
-            mock.patch.object(lid, "detect_languages", return_value=detected) as detect,
+            # The fixture clouds all sit on 0-9 s; pool each speaker from its own turns instead.
+            mock.patch.object(v2, "_speaker_lid_spans", side_effect=lambda cloud, items, *a, **k: original_spans(None, items, *a, **k)),
+            mock.patch.object(lid, "detect_languages", side_effect=detect_by_speaker) as detect,
         ):
             processed = asyncio.run(
                 v2._process_diarization(
@@ -1482,19 +1484,20 @@ class DiarizationLanguageDetectionTests(unittest.TestCase):
             )
         return processed, detect
 
-    def test_each_speaker_is_transcribed_and_reported_in_its_language(self) -> None:
+    def test_each_speaker_is_reported_in_its_language(self) -> None:
         (result, timings, models, warnings, _), detect = self.run_diarization([_lid_result("en"), _lid_result("de")])
 
         detect.assert_called_once()
-        # One pass: a pooled window per speaker, then one per ASR turn (the fake answers only the speakers).
+        # One pass: a pooled window per speaker, then one per ASR turn.
         self.assertEqual(len(detect.call_args.args[0]), 2 + 3)
-        self.assertEqual(sorted(key[3] for _, key in self.manager.calls), ["de", "en"])
+        # One ASR job for all turns: the languages are labels, Cohere 2.0 decodes with its own detection.
+        self.assertEqual([(len(segments), key[3]) for segments, key in self.manager.calls], [(3, "auto")])
         self.assertEqual(
             [
                 (segment["diarization_speaker_id"], segment["language"], segment["text"])
                 for segment in result["transcript"]["segments"]
             ],
-            [("SPEAKER_A", "en", "en0"), ("SPEAKER_B", "de", "de0"), ("SPEAKER_A", "en", "en0")],
+            [("SPEAKER_A", "en", "auto0"), ("SPEAKER_B", "de", "auto0"), ("SPEAKER_A", "en", "auto0")],
         )
         assignments = {item["diarization_speaker_id"]: item for item in result["speaker_assignments"]}
         self.assertEqual(
@@ -1506,7 +1509,7 @@ class DiarizationLanguageDetectionTests(unittest.TestCase):
         self.assertEqual(models["asr"]["language"], "en")
         self.assertEqual(
             models["asr"]["language_detection"],
-            {"model": "openai/whisper-base", "source": "detected", "languages": {"de": 6.0, "en": 12.0}},
+            {"model": COHERE, "source": "detected", "languages": {"de": 6.0, "en": 12.0}},
         )
         self.assertEqual(result["transcript"]["language"], "en")
         self.assertIn("language_detection", timings)
@@ -1518,7 +1521,8 @@ class DiarizationLanguageDetectionTests(unittest.TestCase):
         self.assertEqual(
             (assignments["SPEAKER_B"]["language"], assignments["SPEAKER_B"]["language_source"]), ("fr", "majority")
         )
-        self.assertEqual([key[3] for _, key in self.manager.calls], ["fr"])
+        self.assertEqual({segment["language"] for segment in result["transcript"]["segments"]}, {"fr"})
+        self.assertEqual([key[3] for _, key in self.manager.calls], ["auto"])
 
     def test_an_explicit_language_runs_no_detection(self) -> None:
         (result, _, models, _, _), detect = self.run_diarization([], language="it")
@@ -1569,7 +1573,8 @@ class DiarizationLanguageDetectionTests(unittest.TestCase):
         self.assertEqual(
             [len(segment) for segment in before.calls[0][0]], [len(segment) for segment in after.calls[0][0]]
         )
-        self.assertEqual((before.calls[0][1][3], after.calls[0][1][3]), ("de", "en"))
+        # A configured language is the prompt; detected ones are labels and the key keeps "auto".
+        self.assertEqual((before.calls[0][1][3], after.calls[0][1][3]), ("de", "auto"))
 
     def test_wxc_with_two_languages_never_mixes_them_in_one_chunk(self) -> None:
         languages = v2.SpeakerLanguages({"SPEAKER_A": "en", "SPEAKER_B": "de"}, {}, "en")
@@ -1577,10 +1582,10 @@ class DiarizationLanguageDetectionTests(unittest.TestCase):
 
         chunks = align.await_args.args[2]
         texts = align.await_args.args[3]
-        # Chunks in time order, cut at the turn boundaries, each transcribed in its speaker's language.
+        # Chunks in time order, cut at the turn boundaries (one language each), decoded as one job.
         self.assertEqual(chunks, [(0.2, 6.0), (6.0, 12.0), (12.0, 17.5)])
-        self.assertEqual([text[:2] for text in texts], ["en", "de", "en"])
-        self.assertEqual(sorted(key[3] for _, key in manager.calls), ["de", "en"])
+        self.assertEqual(len(texts), 3)
+        self.assertEqual([(len(segments), key[3]) for segments, key in manager.calls], [(3, "auto")])
         self.assertEqual(diagnostics["superchunk_languages"], {"de": 1, "en": 2})
 
 
@@ -1614,9 +1619,6 @@ def _audio_with_levels(seconds: float, spans) -> np.ndarray:
 
 class TurnLanguageRefinementTests(unittest.TestCase):
     """The speaker's language is the prior; a long enough, confident turn of another language overrides it."""
-
-    def setUp(self) -> None:
-        _patch_lid_download(self)
 
     @staticmethod
     def turns(interjection_end_ms: int = 17000):
@@ -1672,14 +1674,14 @@ class TurnLanguageRefinementTests(unittest.TestCase):
             for segment in result["transcript"]["segments"]
         }
 
-    def test_a_confident_german_turn_in_an_english_cluster_is_decoded_german(self) -> None:
+    def test_a_confident_german_turn_in_an_english_cluster_is_labelled_german(self) -> None:
         audio = _audio_with_levels(26, [(0, 8, 0.1), (8, 14, 0.2), (14, 17, 0.2), (20, 26, 0.2)])
         (result, _, models, _, _), manager, detect, _ = self.run_case(self.turns(), audio)
 
         detect.assert_called_once()  # speakers and turns share one batched pass
         jobs = {key[3]: [round(len(segment) / 16000) for segment in segments] for segments, key in manager.calls}
-        # The 3 s interjection runs with the German job although its cluster is English.
-        self.assertEqual(jobs, {"en": [8], "de": [6, 3, 6]})
+        # One job in turn order; the 3 s interjection is labelled German although its cluster is English.
+        self.assertEqual(jobs, {"auto": [8, 6, 3, 6]})
         self.assertEqual(
             self.segments_by_start(result),
             {
@@ -1704,8 +1706,8 @@ class TurnLanguageRefinementTests(unittest.TestCase):
         chunks, texts = align.await_args.args[2], align.await_args.args[3]
         # Without the override the cluster's English would cover 14-17 s (the bug); now German runs on.
         self.assertEqual(chunks, [(0.2, 7.8), (8.1, 25.8)])
-        self.assertEqual([text[:2] for text in texts], ["en", "de"])
-        self.assertEqual(sorted(key[3] for _, key in manager.calls), ["de", "en"])
+        self.assertEqual(len(texts), 2)
+        self.assertEqual([(len(segments), key[3]) for segments, key in manager.calls], [(2, "auto")])
 
     def test_a_turn_below_the_override_confidence_keeps_its_speakers_language(self) -> None:
         audio = _audio_with_levels(26, [(0, 8, 0.1), (8, 14, 0.2), (14, 17, 0.3), (20, 26, 0.2)])
@@ -1713,7 +1715,7 @@ class TurnLanguageRefinementTests(unittest.TestCase):
 
         self.assertEqual(self.segments_by_start(result)[14000], ("SPEAKER_A", "en", "speaker"))
         jobs = {key[3]: [round(len(segment) / 16000) for segment in segments] for segments, key in manager.calls}
-        self.assertEqual(jobs, {"en": [8, 3], "de": [6, 6]})
+        self.assertEqual(jobs, {"auto": [8, 6, 3, 6]})
 
     def test_a_turn_shorter_than_the_minimum_is_not_detected_and_keeps_its_speakers_language(self) -> None:
         turns = self.turns(interjection_end_ms=15200)  # 1.2 s < LID_TURN_MIN_SECONDS
@@ -1730,14 +1732,13 @@ class TurnLanguageRefinementTests(unittest.TestCase):
         _, manager, _, align = self.run_case(self.turns(), audio, pipeline="wxc", regions=regions)
 
         self.assertEqual(align.await_args.args[2], v2.build_superchunks(regions))
-        self.assertEqual([key[3] for _, key in manager.calls], ["de"])
+        self.assertEqual([key[3] for _, key in manager.calls], ["auto"])
 
 
 class TranscriptPieceLanguageTests(unittest.TestCase):
     """Long transcripts: detection per Silero speech piece, superchunks never mix two languages."""
 
     def setUp(self) -> None:
-        _patch_lid_download(self)
         self.manager = _TextPerChunkManager()
         self.app = _CapturingApp()
         self.app.state.whisper_batch_manager = self.manager
@@ -1763,9 +1764,10 @@ class TranscriptPieceLanguageTests(unittest.TestCase):
         self.assertEqual(len(detect.call_args.args[0]), 4)  # one window per piece
         self.assertEqual(decision.languages, ["de", "de", "de", "en"])
         self.assertEqual(count, 4)
-        self.assertEqual(sorted(key[3] for _, key in self.manager.calls), ["de", "en"])
-        en_job = next(segments for segments, key in self.manager.calls if key[3] == "en")
-        self.assertEqual([round(len(segment) / 16000, 2) for segment in en_job], [12.0])  # 82.5-94 s plus 2 x 0.25 s pad
+        # One job of four chunks; the English piece is a chunk of its own.
+        [(segments, key)] = self.manager.calls
+        self.assertEqual((len(segments), key[3]), (4, "auto"))
+        self.assertEqual(round(len(segments[3]) / 16000, 2), 12.0)  # 82.5-94 s plus 2 x 0.25 s pad
         self.assertEqual(decision.seconds, {"de": 57.0, "en": 11.5})
 
     def test_one_language_keeps_todays_superchunks(self) -> None:
@@ -1775,7 +1777,8 @@ class TranscriptPieceLanguageTests(unittest.TestCase):
 
         expected = v2.padded_chunk_audio(audio, v2.build_superchunks(regions))
         [(segments, key)] = self.manager.calls
-        self.assertEqual(key[3], "de")
+        self.assertEqual(key[3], "auto")
+        self.assertEqual(set(decision.languages), {"de"})
         self.assertEqual(count, len(expected))
         self.assertEqual([len(segment) for segment in segments], [len(segment) for segment in expected])
         self.assertTrue(all(np.array_equal(a, b) for a, b in zip(segments, expected)))
@@ -1807,7 +1810,7 @@ class TranscriptPieceLanguageTests(unittest.TestCase):
         self.assertLess(len(windows), len(regions))  # pooled short pieces, not one window per region
         self.assertTrue(all(len(window) >= lid.LID_TURN_MIN_SECONDS * 16000 for window in windows))
         self.assertEqual((decision.source, set(decision.languages)), ("detected", {"en"}))
-        self.assertEqual([key[3] for _, key in self.manager.calls], ["en"])
+        self.assertEqual([key[3] for _, key in self.manager.calls], ["auto"])
         self.assertEqual(count, len(v2.build_superchunks(regions)))
 
     def test_a_language_change_inside_one_long_region_does_not_decode_the_seam_twice(self) -> None:
@@ -1819,11 +1822,11 @@ class TranscriptPieceLanguageTests(unittest.TestCase):
 
         self.assertEqual(decision.languages, ["de", "en"])
         self.assertEqual(count, 2)
-        de_job = next(segments for segments, key in self.manager.calls if key[3] == "de")
-        en_job = next(segments for segments, key in self.manager.calls if key[3] == "en")
+        [(segments, key)] = self.manager.calls
+        self.assertEqual(key[3], "auto")
         # Outer edges keep CHUNK_PAD_S; the seam is not padded into the other language's chunk.
-        self.assertEqual(len(de_job[0]), int(21.61 * 16000) - int(0.75 * 16000))
-        self.assertEqual(len(en_job[0]), int(61.25 * 16000) - int(21.61 * 16000))
+        self.assertEqual(len(segments[0]), int(21.61 * 16000) - int(0.75 * 16000))
+        self.assertEqual(len(segments[1]), int(61.25 * 16000) - int(21.61 * 16000))
 
 
 if __name__ == "__main__":

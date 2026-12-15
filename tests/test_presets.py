@@ -3,6 +3,7 @@
 Runs without a GPU: the detected cards are faked, and the presets file lives in a temporary directory so a test
 never writes into the real logs/ directory.
 """
+import json
 import os
 import tempfile
 import unittest
@@ -14,6 +15,7 @@ from fastapi.testclient import TestClient
 from backend import genesis_whisper_server_admin as admin
 from backend import genesis_whisper_server_presets as presets
 from backend import genesis_whisper_server_storage as storage
+from backend.genesis_whisper_server_globals import COHERE_V2_MODEL_ID, LEGACY_COHERE_MODEL_ID
 
 TIER_NAMES = ["32GB VRAM", "24GB VRAM", "24+8 VRAM"]
 PARAKEET_TIER = "Parakeet 8GB VRAM"
@@ -25,6 +27,8 @@ class ParakeetTierTests(unittest.TestCase):
         values = presets.BUILTIN_PRESETS[PARAKEET_TIER]["values"]
         self.assertEqual(values["local_model"], "istupakov/parakeet-tdt-0.6b-v3-onnx")
         self.assertIsNone(presets.BUILTIN_PRESETS[PARAKEET_TIER]["target_vram_gb"])
+        # Parakeet ignores the precision; a Whisper model selected afterwards inherits this one.
+        self.assertEqual(values["local_model_precision"], "fp16")
         self.assertNotIn("local_gpu_device", values)
         self.assertLessEqual(values["batch_max_segments"], 4)
         self.assertEqual(values["batch_max_audio_seconds"], 100.0)
@@ -80,11 +84,12 @@ class BuiltinPresetTests(_PresetTestCase):
                     {key: normalized[key] for key in values}, values, "a built-in value would be clamped or rejected"
                 )
 
-    def test_tier_values_are_the_measured_ones(self) -> None:
-        # Measured on the RTX 5090 (2026-10-16): 400 s batches reach the 16-segment cap at +0 MB, ReDimNet batch 4
-        # saves 1.4 GB peak (9.7 -> 8.3 GB) on the 24 GB cards.
+    def test_tier_values(self) -> None:
+        # bf16 is the measured precision of Cohere Transcribe 2.0 (faster than fp16, same text). The other values
+        # were chosen for its predecessor and are kept: 400 s batches reach the 16-segment cap, ReDimNet batch 4
+        # keeps the diarization peak lower on the 24 GB cards.
         common = {
-            "local_model_precision": "fp16",
+            "local_model_precision": "bf16",
             "cohere_cuda_graphs": True,
             "batch_max_segments": 16,
             "batch_max_audio_seconds": 400.0,
@@ -97,26 +102,37 @@ class BuiltinPresetTests(_PresetTestCase):
                     presets.BUILTIN_PRESETS[name]["values"], {**common, "redimnet_max_batch_size": redimnet_batch}
                 )
 
-    def test_tiers_leave_batch_wait_and_the_model_choice_alone(self) -> None:
-        # batch_wait_time_ms below the 500 ms default is an open recommendation, not measured yet.
+    def test_tiers_leave_the_model_choice_alone(self) -> None:
         for name in TIER_NAMES:
             with self.subTest(name=name):
                 values = presets.BUILTIN_PRESETS[name]["values"]
-                self.assertNotIn("batch_wait_time_ms", values)
                 self.assertNotIn("local_model", values)
                 self.assertNotIn("local_gpu_device", values)
 
-    def test_tier_descriptions_state_the_measured_vram(self) -> None:
+    def test_tier_descriptions_state_only_vram_measured_with_cohere_2_0(self) -> None:
+        # Measured with 2.0 is the RTX 5090 only (2026-12-15); the 24 GB cards must say so instead of carrying
+        # the numbers of the removed 03-2026.
         expected = {
-            "32GB VRAM": ("6.3 GB idle", "9.7 GB peak", "RTX 5090"),
-            "24GB VRAM": ("6.3 GB idle", "8.3 GB peak", "RTX 5090"),
-            "24+8 VRAM": ("6.6 GB idle", "9.9 GB peak", "RTX 3090"),
+            "32GB VRAM": ("Cohere Transcribe 2.0", "7.4 GB idle", "12.9 GB peak", "RTX 5090"),
+            "24GB VRAM": ("RTX 4090", "RTX 3090", "not measured with Cohere Transcribe 2.0 yet"),
+            "24+8 VRAM": ("RTX 3090", "not measured with Cohere Transcribe 2.0 on the RTX 3090 yet"),
         }
-        for name, measured in expected.items():
+        for name, fragments in expected.items():
             with self.subTest(name=name):
                 description = presets.BUILTIN_PRESETS[name]["description"]
-                for fragment in measured:
+                for fragment in fragments:
                     self.assertIn(fragment, description)
+                self.assertNotIn("fp16", description)
+                for stale in ("6.3 GB", "9.7 GB", "8.3 GB", "6.6 GB", "9.9 GB", "20.7 GB"):
+                    self.assertNotIn(stale, description)
+        for name in ("24GB VRAM", "24+8 VRAM"):
+            self.assertNotRegex(presets.BUILTIN_PRESETS[name]["description"], r"\d GB (idle|peak)")
+
+    def test_gpu_tiers_belong_to_cohere_2_0_and_it_starts_on_the_24gb_tier(self) -> None:
+        for name in TIER_NAMES:
+            self.assertEqual(presets.BUILTIN_PRESET_MODELS[name], COHERE_V2_MODEL_ID)
+        self.assertEqual(presets.MODEL_START_PRESETS[COHERE_V2_MODEL_ID], "24GB VRAM")
+        self.assertNotIn(LEGACY_COHERE_MODEL_ID, presets.MODEL_START_PRESETS)
 
     def test_two_card_tier_no_longer_describes_an_external_diarization_service(self) -> None:
         description = presets.BUILTIN_PRESETS["24+8 VRAM"]["description"]
@@ -172,7 +188,8 @@ class UserPresetTests(_PresetTestCase):
             "  my   tier ",
             {
                 "batch_max_segments": 0,
-                "batch_wait_time_ms": "250",
+                "scheduler_long_job_min_chunks": "7",
+                "batch_wait_time_ms": 250,
                 "huggingface_token": "hf_secret",
                 "dia_api_key": "dia_secret",
                 "local_model_cache_path": "D:\\models",
@@ -182,7 +199,8 @@ class UserPresetTests(_PresetTestCase):
         )
         self.assertEqual(saved["name"], "my tier")
         self.assertEqual(
-            saved["values"], {"batch_max_segments": 1, "batch_wait_time_ms": 250, "local_model_precision": "bf16"}
+            saved["values"],
+            {"batch_max_segments": 1, "scheduler_long_job_min_chunks": 7, "local_model_precision": "bf16"},
         )
         listed = [preset for preset in presets.resolve_presets() if not preset["built_in"]]
         self.assertEqual([(preset["name"], preset["values"]) for preset in listed], [("my tier", saved["values"])])
@@ -191,6 +209,36 @@ class UserPresetTests(_PresetTestCase):
         self.assertNotIn("hf_secret", stored)
         self.assertNotIn("dia_secret", stored)
         self.assertNotIn("models", stored)
+
+    def test_a_saved_preset_with_the_removed_batch_wait_loads_without_it(self) -> None:
+        with open(self.presets_file, "w", encoding="utf-8") as file_obj:
+            json.dump(
+                {
+                    "old": {
+                        "name": "old",
+                        "values": {"batch_wait_time_ms": 150, "batch_max_segments": 5},
+                        "created_at": "2026-10-01T10:00:00",
+                    },
+                    "only wait": {"name": "only wait", "values": {"batch_wait_time_ms": 150}, "created_at": None},
+                },
+                file_obj,
+            )
+
+        listed = {preset["name"]: preset for preset in presets.resolve_presets() if not preset["built_in"]}
+
+        # Counter-check: the rest of the preset is still there, so the file was read and not skipped.
+        self.assertEqual(listed["old"]["values"], {"batch_max_segments": 5})
+        self.assertEqual(listed["only wait"]["values"], {})
+        self.assertNotIn("batch_wait_time_ms", presets.PRESET_KEYS)
+
+        # The next write of the file leaves the key out.
+        presets.save_user_preset("new", {"batch_max_segments": 4})
+        with open(self.presets_file, "r", encoding="utf-8") as file_obj:
+            stored = json.load(file_obj)
+        self.assertEqual(stored["old"]["values"], {"batch_max_segments": 5})
+        self.assertNotIn("batch_wait_time_ms", json.dumps(stored))
+        with self.assertRaisesRegex(ValueError, "no settings"):
+            presets.save_user_preset("wait", {"batch_wait_time_ms": 150})
 
     def test_resaving_keeps_created_at_and_sorts_by_name(self) -> None:
         first = presets.save_user_preset("beta", {"batch_max_segments": 8})
@@ -244,9 +292,20 @@ class FirstStartPresetTests(_PresetTestCase):
         self.assertTrue(applied)
         for key, value in presets.BUILTIN_PRESETS["24GB VRAM"]["values"].items():
             self.assertEqual(settings[key], value, key)
+        self.assertEqual((settings["local_model"], settings["local_model_precision"]), (COHERE_V2_MODEL_ID, "bf16"))
+        self.assertNotIn("language_detection_model", settings)
         self.assertEqual(settings["local_gpu_device"], "auto")
         self.assertEqual(settings["local_model_cache_path"], storage.DEFAULT_SETTINGS["local_model_cache_path"])
         self.assertTrue(os.path.exists(storage.SETTINGS_FILE))
+        self.assertEqual(storage.load_settings(), settings)
+
+    def test_a_seed_that_names_the_removed_model_starts_on_2_0(self) -> None:
+        with open(storage.SETTINGS_SEED_FILE, "w", encoding="utf-8") as file_obj:
+            json.dump({"local_model": LEGACY_COHERE_MODEL_ID, "language_detection_model": "openai/whisper-small"}, file_obj)
+        settings, applied = presets.load_settings_or_first_start_preset()
+        self.assertTrue(applied)
+        self.assertEqual(settings["local_model"], COHERE_V2_MODEL_ID)
+        self.assertNotIn("language_detection_model", settings)
         self.assertEqual(storage.load_settings(), settings)
 
     def test_first_start_keeps_the_seeded_cache_path(self) -> None:

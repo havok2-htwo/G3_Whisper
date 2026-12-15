@@ -19,7 +19,7 @@ from backend import genesis_whisper_server_gpu as gpu
 from backend import genesis_whisper_server_progress as progress
 from backend import genesis_whisper_server_v2 as v2
 from tests import test_v2_api as _v2_tests
-from tests.test_v2_api import _CapturingApp, _lid_result, _patch_lid_download, _payload, _request, _upload
+from tests.test_v2_api import _CapturingApp, _lid_result, _payload, _request, _upload
 
 PID = "0123456789abcdef0123456789abcdef"
 
@@ -384,9 +384,6 @@ class PipelineWiringTests(unittest.TestCase):
     """The real diarization path enters its phases in the order of MODE_PHASES (models and ASR faked)."""
 
     TURNS = _v2_tests.DiarizationLanguageDetectionTests.TURNS
-
-    def setUp(self) -> None:
-        _patch_lid_download(self)
 
     def _tracked(self, run) -> tuple[list[str], progress.ProgressEntry]:
         registry, _ = _registry()

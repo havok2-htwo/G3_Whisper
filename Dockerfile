@@ -3,8 +3,8 @@
 # GENESIS Whisper Server — GPU transcription/diarization service.
 # Target host: Linux + NVIDIA driver + nvidia-container-toolkit (RTX 5090 / sm_120 OK).
 # The image ships NO models: they are downloaded from Hugging Face into the mounted
-# /app/models volume on first use (the default Cohere Transcribe model eagerly at
-# warmup -- gated, needs HUGGINGFACE_TOKEN; ReDimNet2 at warmup as well).
+# /app/models volume on first use (the default Cohere Transcribe 2.0 model eagerly at
+# warmup -- public, no HUGGINGFACE_TOKEN needed; ReDimNet2 at warmup as well).
 
 ############################  1) Frontend build  ############################
 FROM node:22-bookworm-slim AS frontend
@@ -37,8 +37,8 @@ ENV OPENBLAS_NUM_THREADS=4
 #   libsndfile1    -> soundfile / librosa
 #   libsamplerate0 -> the `samplerate` resampler
 #   build-essential-> g++/gcc toolchain torch.compile / Inductor uses to JIT-compile the CUDA
-#                     kernel wrappers on first inference (Cohere transcribe() + the optional
-#                     Whisper torch.compile). Without it Inductor raises "No working C++ compiler".
+#                     kernel wrappers on first inference (the optional Whisper torch.compile).
+#                     Without it Inductor raises "No working C++ compiler".
 #   curl           -> container HEALTHCHECK
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ffmpeg \

@@ -10,6 +10,7 @@ from typing import Any
 from huggingface_hub import snapshot_download
 
 from .genesis_whisper_server_globals import (
+    COHERE_V2_MODEL_ID,
     LOCAL_ASR_MODEL_SPECS,
     PARAKEET_MODEL_ID,
     current_settings,
@@ -18,6 +19,10 @@ from .genesis_whisper_server_globals import (
 )
 
 BYTES_PER_GB = 1024 ** 3
+# Repo files the server never reads (Cohere 2.0: example audio, tests, fp8 scales for Cohere's own runtime).
+_DOWNLOAD_IGNORE_PATTERNS: dict[str, list[str]] = {
+    COHERE_V2_MODEL_ID: ["assets/*", "tests/*", "fp8_scales.safetensors", "*.md", ".gitattributes"],
+}
 _model_jobs_lock = threading.Lock()
 _model_jobs: dict[tuple[str, str], dict[str, Any]] = {}
 
@@ -160,20 +165,14 @@ def _supported_model_specs() -> dict[str, dict[str, Any]]:
         }
         for label, spec in LOCAL_ASR_MODEL_SPECS.items()
     }
-    specs["CohereLabs/cohere-transcribe-03-2026"]["required_files"] = (
+    # Native transformers 5 model: the feature extractor lives in processor_config.json.
+    specs[COHERE_V2_MODEL_ID]["required_files"] = (
         "config.json",
-        "preprocessor_config.json",
         "processor_config.json",
-        "configuration_cohere_asr.py",
-        "modeling_cohere_asr.py",
-        "processing_cohere_asr.py",
-        "tokenization_cohere_asr.py",
         "tokenizer_config.json",
-        "tokenizer.model",
+        "tokenizer.json",
     )
-    specs["CohereLabs/cohere-transcribe-03-2026"]["required_any_groups"] = (
-        ("model.safetensors", "model.safetensors.index.json", "pytorch_model.bin", "pytorch_model.bin.index.json"),
-    )
+    specs[COHERE_V2_MODEL_ID]["required_any_groups"] = (("model.safetensors", "model.safetensors.index.json"),)
     # ONNX export: encoder/decoder graphs plus external weights and the mel preprocessor, no tokenizer json.
     specs[PARAKEET_MODEL_ID]["required_files"] = (
         "config.json",
@@ -263,11 +262,12 @@ def queue_model_download(model_id: str, storage_path: str, huggingface_token: st
 
     def worker() -> None:
         try:
+            # huggingface_hub >= 1.0 always resumes and no longer takes resume_download.
             snapshot_download(
                 model_id,
                 cache_dir=str(storage_root),
-                resume_download=True,
                 token=download_token,
+                ignore_patterns=_DOWNLOAD_IGNORE_PATTERNS.get(model_id),
             )
         except Exception as exc:
             with _model_jobs_lock:
