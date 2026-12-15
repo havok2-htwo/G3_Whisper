@@ -24,7 +24,9 @@ from .genesis_whisper_server_cohere_cuda_graphs import (
     install_cohere_cuda_graphs,
     install_cohere_cudnn_free_encoder,
 )
+from .genesis_whisper_server_cohere_v2_graphs import install_cohere_v2_graphs, uninstall_cohere_v2_graphs
 from .genesis_whisper_server_globals import (
+    COHERE_LANGUAGE_CODES,
     COHERE_MODEL_URL,
     PARAKEET_ONNX_MODEL_NAME,
     current_settings,
@@ -35,15 +37,30 @@ from .genesis_whisper_server_globals import (
     resolve_local_model_cache_path,
     settings_lock,
     uses_cohere_backend,
+    uses_cohere_v2_backend,
     uses_parakeet_backend,
 )
 
 COHERE_MAX_INFERENCE_BATCH_SIZE = 16
+# Cohere 2.0: "verbatim" keeps fillers and false starts like 03-2026 did ("clean" drops them).
+COHERE_V2_TRANSCRIPT_MODE = "verbatim"
+# Cohere 2.0 snapshot files the server needs. The repo also carries example audio and tests, and fp8_scales for
+# Cohere's own fast-gpu-asr runtime; none of them is downloaded.
+# Cohere 2.0 decode budget per batch: tokens per second of the longest item (the processor cuts at 35 s) plus a
+# floor. Real speech measured at most 5.7 tokens/s (owner's de/en meeting); a near-empty item (a 9 ms tail) ran
+# into the 512-token generation limit and held its whole batch for all 512 steps (10 min of audio: 6.9 s instead
+# of 2.4 s).
+COHERE_V2_TOKENS_PER_SECOND = 10.0
+COHERE_V2_MIN_NEW_TOKENS = 24
+COHERE_V2_MAX_CHUNK_SECONDS = 35.0
+COHERE_V2_DOWNLOAD_IGNORE = ["assets/*", "tests/*", "fp8_scales.safetensors", "*.md", ".gitattributes"]
 PARAKEET_SAMPLE_RATE = 16000
 LAST_LOCAL_ASR_LOAD_ERROR: Optional[str] = None
 # Installierter Cohere-Inferenz-Patch des geladenen Modells: CohereCudaGraphs (Graphen +
 # cuDNN-freier eager Encoder) oder CohereCudnnFreeEncoder (nur eager). None = kein Patch.
 _COHERE_INFERENCE_PATCH: Optional[Any] = None
+# Cohere 2.0: bucketed static-cache decoding as CUDA graphs (genesis_whisper_server_cohere_v2_graphs).
+_COHERE_V2_GRAPHS: Optional[Any] = None
 _LOGGED_COMPILE_SKIP_REASONS: set = set()
 
 
@@ -217,6 +234,14 @@ def _is_snapshot_ready_for_model(model_id: str, snapshot_path: str) -> bool:
     if not snapshot_path or not os.path.isdir(snapshot_path):
         return False
 
+    if uses_cohere_v2_backend(model_id):
+        # Native in transformers 5: no remote code, no preprocessor_config.json (the feature extractor lives in
+        # processor_config.json), a tokenizer.json instead of a SentencePiece model.
+        required_files = ["config.json", "processor_config.json", "tokenizer_config.json", "tokenizer.json"]
+        if not all(os.path.isfile(os.path.join(snapshot_path, filename)) for filename in required_files):
+            return False
+        return _snapshot_contains_any(snapshot_path, ["model.safetensors", "model.safetensors.index.json"])
+
     required_files = ["config.json", "preprocessor_config.json"]
     if uses_cohere_backend(model_id):
         required_files.extend(
@@ -317,7 +342,7 @@ def _resolve_cohere_pretrained_source(
     if cached_snapshot_path:
         return cached_snapshot_path, {"local_files_only": True}
 
-    if not huggingface_token:
+    if not huggingface_token and not uses_cohere_v2_backend(model_id):
         if cache_path:
             return model_id, {"cache_dir": cache_path}
         return model_id, {}
@@ -326,12 +351,11 @@ def _resolve_cohere_pretrained_source(
         f"[INFO] Cohere-Snapshot fuer '{model_id}' ist lokal unvollstaendig. Starte vollstaendigen Hugging-Face-Download...",
         file=sys.stderr,
     )
-    snapshot_path = snapshot_download(
-        model_id,
-        cache_dir=cache_path or None,
-        resume_download=True,
-        token=huggingface_token,
-    )
+    download_kwargs: Dict[str, Any] = {"cache_dir": cache_path or None, "token": huggingface_token}
+    if uses_cohere_v2_backend(model_id):
+        download_kwargs["ignore_patterns"] = COHERE_V2_DOWNLOAD_IGNORE
+    # huggingface_hub >= 1.0 always resumes and no longer takes resume_download.
+    snapshot_path = snapshot_download(model_id, **download_kwargs)
     print(f"[INFO] Cohere-Snapshot bereit: '{snapshot_path}'", file=sys.stderr)
     return snapshot_path, {"local_files_only": True}
 
@@ -435,7 +459,10 @@ def _uninstall_cohere_inference_patch() -> None:
     """Graphen/Encoder-Patch entfernen; muss vor ``empty_cache`` laufen, sonst bleiben die
     privaten Graph-Pools reserviert."""
 
-    global _COHERE_INFERENCE_PATCH
+    global _COHERE_INFERENCE_PATCH, _COHERE_V2_GRAPHS
+    if _COHERE_V2_GRAPHS is not None:
+        _COHERE_V2_GRAPHS = None
+        uninstall_cohere_v2_graphs()
     patch = _COHERE_INFERENCE_PATCH
     _COHERE_INFERENCE_PATCH = None
     if patch is None:
@@ -447,6 +474,9 @@ def _uninstall_cohere_inference_patch() -> None:
 
 
 def cohere_cuda_graphs_active(model=None) -> bool:
+    v2_graphs = _COHERE_V2_GRAPHS
+    if v2_graphs is not None and (model is None or v2_graphs.model is model):
+        return True
     patch = _COHERE_INFERENCE_PATCH
     if patch is None or not getattr(patch, "installed", False) or not hasattr(patch, "warmup"):
         return False
@@ -454,6 +484,8 @@ def cohere_cuda_graphs_active(model=None) -> bool:
 
 
 def get_cohere_inference_patch_stats() -> Optional[Dict[str, Any]]:
+    if _COHERE_V2_GRAPHS is not None:
+        return dict(_COHERE_V2_GRAPHS.stats)
     patch = _COHERE_INFERENCE_PATCH
     if patch is None:
         return None
@@ -527,6 +559,23 @@ def _install_cohere_inference_patch(model, normalized_precision: str) -> None:
         _COHERE_INFERENCE_PATCH = install_cohere_cudnn_free_encoder(model)
     except Exception as exc:
         print(f"[WARNUNG] cuDNN-freier Cohere-Encoder konnte nicht installiert werden: {exc}", file=sys.stderr)
+
+
+def _install_cohere_v2_graphs(model, processor) -> None:
+    """Record Cohere 2.0's decoding graphs at load (on the GPU executor thread, like the 03-2026 graphs)."""
+
+    global _COHERE_V2_GRAPHS
+    _uninstall_cohere_inference_patch()
+    model_device, _ = _get_model_device_and_dtype(model)
+    if model_device.type != "cuda":
+        return
+    if not _cohere_cuda_graphs_enabled():
+        print("[INFO] Cohere 2.0 CUDA-Graphs per Einstellung deaktiviert -> eager generate.", file=sys.stderr)
+        return
+    _COHERE_V2_GRAPHS = install_cohere_v2_graphs(model, processor)
+    if _COHERE_V2_GRAPHS is None:
+        gc.collect()
+        torch.cuda.empty_cache()
 
 
 def _first_token_id(value) -> Optional[int]:
@@ -619,7 +668,34 @@ def get_last_local_asr_load_error() -> Optional[str]:
     return LAST_LOCAL_ASR_LOAD_ERROR
 
 
+def _make_remote_model_class_compatible(pretrained_source: str, pretrained_args: Dict[str, Any]) -> None:
+    """Let remote code written for transformers 4 load under transformers 5.
+
+    Cohere 03-2026's remote ``modeling_cohere_asr.py`` declares ``_keys_to_ignore_on_load_unexpected`` as a
+    list; transformers 5 unions it with a set (``list | set`` -> TypeError) after the weights are loaded. The
+    class is resolved through the snapshot's ``auto_map`` and its key patterns are turned into sets, which both
+    major versions accept. Anything going wrong here is left to ``from_pretrained`` to report.
+    """
+    try:
+        from transformers import AutoConfig
+        from transformers.dynamic_module_utils import get_class_from_dynamic_module
+
+        config = AutoConfig.from_pretrained(pretrained_source, trust_remote_code=True, **pretrained_args)
+        class_reference = (getattr(config, "auto_map", None) or {}).get("AutoModelForSpeechSeq2Seq")
+        if not class_reference:
+            return
+        model_class = get_class_from_dynamic_module(class_reference, pretrained_source, **pretrained_args)
+    except Exception:
+        return
+    for attribute in ("_keys_to_ignore_on_load_unexpected", "_keys_to_ignore_on_load_missing"):
+        patterns = getattr(model_class, attribute, None)
+        if isinstance(patterns, (list, tuple)):
+            setattr(model_class, attribute, set(patterns))
+
+
 def _load_auto_speech_model(pretrained_source: str, pretrained_args: Dict[str, Any], model_kwargs: Dict[str, Any]):
+    if model_kwargs.get("trust_remote_code"):
+        _make_remote_model_class_compatible(pretrained_source, pretrained_args)
     try:
         return AutoModelForSpeechSeq2Seq.from_pretrained(pretrained_source, **model_kwargs, **pretrained_args)
     except TypeError as exc:
@@ -729,7 +805,7 @@ def load_local_asr_model(model_id: str, device_selection: str, cache_path: str, 
                     file=sys.stderr,
                 )
                 return True
-            if uses_cohere_backend(model_id):
+            if uses_cohere_backend(model_id) or uses_cohere_v2_backend(model_id):
                 pretrained_source, pretrained_args = _resolve_cohere_pretrained_source(
                     model_id,
                     resolved_cache_path,
@@ -753,6 +829,17 @@ def load_local_asr_model(model_id: str, device_selection: str, cache_path: str, 
                     trust_remote_code=True,
                 )
                 model = _load_auto_speech_model(pretrained_source, pretrained_args, model_kwargs)
+            elif uses_cohere_v2_backend(model_id):
+                # Native transformers class (CohereAsrV2ForConditionalGeneration), sdpa attention.
+                processor = AutoProcessor.from_pretrained(pretrained_source, **pretrained_args)
+                model_kwargs = _build_model_kwargs(
+                    normalized_precision,
+                    use_gpu,
+                    target_device,
+                    torch_dtype,
+                    attn_implementation,
+                )
+                model = _load_auto_speech_model(pretrained_source, pretrained_args, model_kwargs)
             else:
                 processor = WhisperProcessor.from_pretrained(pretrained_source, **pretrained_args)
                 model_kwargs = _build_model_kwargs(
@@ -773,7 +860,11 @@ def load_local_asr_model(model_id: str, device_selection: str, cache_path: str, 
                     model = _maybe_compile_whisper_model(model, use_gpu)
 
             model.eval()
-            if uses_cohere_backend(model_id) and target_device != "cpu" and not uses_bnb_quantization:
+            if (
+                (uses_cohere_backend(model_id) or uses_cohere_v2_backend(model_id))
+                and target_device != "cpu"
+                and not uses_bnb_quantization
+            ):
                 model.to(target_device)
             model_device, _ = _get_model_device_and_dtype(model)
             if not use_gpu and model_device.type != "cpu":
@@ -781,6 +872,13 @@ def load_local_asr_model(model_id: str, device_selection: str, cache_path: str, 
             if uses_cohere_backend(model_id):
                 _ensure_cohere_generation_token_ids(model, processor)
                 _install_cohere_inference_patch(model, normalized_precision)
+            elif uses_cohere_v2_backend(model_id):
+                # Every call passes max_new_tokens (at most 374); the snapshot's max_length=512 only made
+                # transformers warn about both being set on each batch.
+                if getattr(model, "generation_config", None) is not None:
+                    model.generation_config.max_length = None
+                if not uses_bnb_quantization:
+                    _install_cohere_v2_graphs(model, processor)
 
             _store_local_model_components(model, processor, target_identifier, model_backend)
             LAST_LOCAL_ASR_LOAD_ERROR = None
@@ -1009,6 +1107,61 @@ def _transcribe_cohere_batch(processor, model, audio_batch: List[np.ndarray], la
     return transcriptions
 
 
+def cohere_v2_prompt_language(language: Optional[str]) -> Optional[str]:
+    """The language slot of Cohere 2.0's prompt: a code it knows, or None for its own detection (<|unklang|>)."""
+
+    normalized = (language or "auto").strip().lower()
+    return normalized if normalized in COHERE_LANGUAGE_CODES else None
+
+
+def cohere_v2_max_new_tokens(audio_batch: List[np.ndarray], sample_rate: int = 16000) -> int:
+    """Token budget of one Cohere 2.0 batch: its longest row (at most one 35 s chunk) at 10 tokens/s, at least 24."""
+
+    longest = max((len(audio) for audio in audio_batch), default=0) / float(sample_rate)
+    seconds = min(longest, COHERE_V2_MAX_CHUNK_SECONDS)
+    return max(COHERE_V2_MIN_NEW_TOKENS, int(seconds * COHERE_V2_TOKENS_PER_SECOND) + COHERE_V2_MIN_NEW_TOKENS)
+
+
+def _transcribe_cohere_v2_batch(processor, model, audio_batch: List[np.ndarray], language: str, batch_size: int) -> List[str]:
+    """Cohere 2.0 through the native processor: one prompt language for the batch, "auto" = the model's own LID.
+
+    Items longer than 35 s are cut at quiet points by the processor and joined again by ``audio_chunk_index``, so
+    one text comes back per item in order.
+    """
+
+    prompt_language = cohere_v2_prompt_language(language)
+    model_device, model_dtype = _get_model_device_and_dtype(model)
+    effective_batch_size = max(1, min(int(batch_size), COHERE_MAX_INFERENCE_BATCH_SIZE))
+    transcriptions: List[str] = []
+    for start_index in range(0, len(audio_batch), effective_batch_size):
+        sub_batch = _normalize_audio_batch(audio_batch[start_index:start_index + effective_batch_size])
+        inputs = processor.apply_transcription_request(
+            sub_batch,
+            language=prompt_language,
+            transcript_mode=COHERE_V2_TRANSCRIPT_MODE,
+        )
+        audio_chunk_index = inputs.get("audio_chunk_index")
+        predicted_ids = None
+        graphs = _COHERE_V2_GRAPHS
+        if graphs is not None and graphs.model is model:
+            try:
+                predicted_ids = graphs.generate(inputs)
+            except Exception as exc:
+                print(f"[WARNUNG] Cohere 2.0 Graph-Decoding fehlgeschlagen, eager: {type(exc).__name__}: {exc}", file=sys.stderr)
+                predicted_ids = None
+        if predicted_ids is None:
+            inputs = inputs.to(model_device, dtype=model_dtype)
+            with torch.inference_mode():
+                predicted_ids = model.generate(**inputs, max_new_tokens=cohere_v2_max_new_tokens(sub_batch))
+        texts = processor.decode(predicted_ids, skip_special_tokens=True, audio_chunk_index=audio_chunk_index)
+        if isinstance(texts, str):
+            texts = [texts]
+        if len(texts) != len(sub_batch):
+            raise RuntimeError(f"Cohere 2.0 returned {len(texts)} texts for {len(sub_batch)} audio items.")
+        transcriptions.extend(str(text).strip() for text in texts)
+    return transcriptions
+
+
 def transcribe_local_asr(audio_data_np: np.ndarray, language: str) -> str:
     return transcribe_local_asr_batch([audio_data_np], language=language, batch_size=1)[0]
 
@@ -1030,4 +1183,6 @@ def transcribe_local_asr_batch(audio_batch: List[np.ndarray], language: str, bat
         return _transcribe_parakeet_batch(model, audio_batch)
     if model_backend == "cohere_transcribe":
         return _transcribe_cohere_batch(processor, model, audio_batch, language=language, batch_size=batch_size)
+    if model_backend == "cohere_transcribe_v2":
+        return _transcribe_cohere_v2_batch(processor, model, audio_batch, language=language, batch_size=batch_size)
     return _transcribe_whisper_batch(processor, model, audio_batch, language=language)

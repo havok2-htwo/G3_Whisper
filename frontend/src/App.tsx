@@ -72,7 +72,7 @@ type JobEntry = {
   finished_at?: string;
 };
 
-type BenchmarkWorkflow = "whisper_chunk_queue" | "cohere_audio_batch" | string;
+type BenchmarkWorkflow = "whisper_chunk_queue" | "cohere_audio_batch" | "cohere_v2_audio_batch" | string;
 type AuthState = "loading" | "login" | "change" | "ready";
 type HistoryActionKind = "retry" | "download";
 
@@ -277,6 +277,9 @@ function formatBackendLabel(backend: string) {
   if (backend === "cohere_transcribe") {
     return "Cohere";
   }
+  if (backend === "cohere_transcribe_v2") {
+    return "Cohere 2.0";
+  }
   return backend === "parakeet" ? "Parakeet (ONNX)" : "Whisper";
 }
 
@@ -287,6 +290,9 @@ function resolveModelPath(model: ManagedModel) {
 function describeBenchmarkWorkflow(workflow: BenchmarkWorkflow) {
   if (workflow === "cohere_audio_batch") {
     return "Cohere whole-audio batch";
+  }
+  if (workflow === "cohere_v2_audio_batch") {
+    return "Cohere 2.0 whole-audio batch";
   }
   if (workflow === "parakeet_audio_batch") {
     return "Parakeet whole-audio batch";
@@ -2520,7 +2526,11 @@ export default function App() {
                         label="Detect the language (Cohere, language Auto)"
                         checked={settingsForm.cohere_language_detection}
                         onChange={(value) => updateSetting("cohere_language_detection", value)}
-                        hint="Cohere cannot detect a language itself. With Auto, a small Whisper model picks one of the 14 Cohere languages per request before transcription: per clip, per ~25 s chunk of a long file, per speaker in diarization. An explicit language (setting or request) always wins. Off, or when the detection model cannot be loaded, Auto transcribes as German."
+                        hint={
+                          activeModelOption?.backend === "cohere_transcribe_v2"
+                            ? "Cohere 2.0 detects the language itself but does not say which one. With Auto and this on, 2.0 itself (no extra model) labels each clip, ~25 s chunk of a long file, speaker and turn with one of its 14 languages and cuts long files at language changes; the text is still decoded with the model's own detection, so short interjections in another language stay in that language. Results carry the labels. Off, results report \"auto\". An explicit language (setting or request) always wins."
+                            : "Cohere cannot detect a language itself. With Auto, a small Whisper model picks one of the 14 Cohere languages per request before transcription: per clip, per ~25 s chunk of a long file, per speaker in diarization. An explicit language (setting or request) always wins. Off, or when the detection model cannot be loaded, Auto transcribes as German."
+                        }
                       />
                     )}
                     {activeModelFields.includes("cohere_cuda_graphs") && (
@@ -2528,7 +2538,11 @@ export default function App() {
                         label="Cohere CUDA graphs"
                         checked={settingsForm.cohere_cuda_graphs}
                         onChange={(value) => updateSetting("cohere_cuda_graphs", value)}
-                        hint="Replays the Cohere encoder and greedy decoder as captured CUDA graphs: short clips run several times faster with identical transcripts, for about 0.5 GB more VRAM (hard cap 1.5 GB) and a few seconds of extra warmup. fp16/bf16 on CUDA only. Takes effect on the next model (re)load."
+                        hint={
+                          activeModelOption?.backend === "cohere_transcribe_v2"
+                            ? "Decodes Cohere 2.0 on a static cache replayed as CUDA graphs: about 2x faster (live turns and short clips most), for about 1.6 GB more VRAM and ~40 s extra warmup at load. About 1 in 12 texts differs from eager decoding in a single word, either way. CUDA only. Takes effect on the next model (re)load."
+                            : "Replays the Cohere encoder and greedy decoder as captured CUDA graphs: short clips run several times faster with identical transcripts, for about 0.5 GB more VRAM (hard cap 1.5 GB) and a few seconds of extra warmup. fp16/bf16 on CUDA only. Takes effect on the next model (re)load."
+                        }
                       />
                     )}
                   </div>
@@ -2577,10 +2591,11 @@ export default function App() {
                           )}
                         </div>
                         <span className="hint">
-                          Needed for gated models such as Cohere Transcribe (the default). Accept its license on{" "}
+                          Needed for gated models such as Cohere Transcribe 03/2026. Accept its license on{" "}
                           <a href="https://huggingface.co/CohereLabs/cohere-transcribe-03-2026" target="_blank" rel="noreferrer">
                             Hugging Face
                           </a>{" "}
+                          (Cohere Transcribe 2.0 is not gated){" "}
                           with the account that owns the token. The saved token is never shown again; a newly typed one is
                           also used for downloads before you save.
                         </span>

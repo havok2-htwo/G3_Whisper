@@ -15,6 +15,13 @@ GPU lock for all its windows at once. The download is a separate step (``prepare
 thread before any GPU lock is taken: a 1.6 GB first download must never stall the ASR queue, live embeddings
 or another colocated GPU service, so the GPU phase itself only ever loads a complete local snapshot.
 
+Cohere Transcribe 2.0 detects the language by itself but does not say which one it chose. With 2.0 as the ASR
+model the detector is 2.0 itself ("native"): the same one encoder pass, one decoder step at its prompt's language
+slot (after <|startofcontext|><|startoftranscript|><|pnc|><|verbatim|>), a softmax over its 14 language tokens.
+No second model is downloaded or kept in VRAM; the weights are read from the loaded ASR model on every call, so
+a model switch never leaves them referenced here. On the owner's de/en meeting it agreed with whisper-base on
+every 30 s window and was right on short turns where whisper-base was not (2-4 s German read as en/ar/zh/ko).
+
 Detection is advisory: when the model cannot be loaded or a clip has too little speech, the request runs with
 COHERE_FALLBACK_LANGUAGE exactly as before and reports why in its warnings. It never fails a request.
 """
@@ -39,12 +46,15 @@ import torch
 from .genesis_whisper_server_globals import (
     COHERE_FALLBACK_LANGUAGE,
     COHERE_LANGUAGE_CODES,
+    COHERE_V2_MODEL_ID,
     DEFAULT_LANGUAGE_DETECTION_MODEL,
     LANGUAGE_DETECTION_MODEL_OPTIONS,
     current_settings,
+    local_model_components,
     resolve_local_model_cache_path,
     settings_lock,
-    uses_cohere_backend,
+    uses_cohere_v2_backend,
+    uses_language_detection_backend,
 )
 from .genesis_whisper_server_gpu import run_sliced_gpu_phase, shared_gpu_lease
 from .genesis_whisper_server_vid import resolve_local_device
@@ -89,6 +99,12 @@ LID_TURN_OVERRIDE_CONFIDENCE = 0.85
 LID_SHORT_POOL_SECONDS = 8.0
 # Windows per encoder call. whisper-base at 8 x 30 s is about 0.2 GB of activations in FP16.
 LID_BATCH_SIZE = 8
+# Cohere 2.0 as its own detector: its 48-layer encoder costs per second of audio (whisper-base pads every window
+# to 30 s and is small), so its windows are cut to their middle 15 s, sorted by length into batches of 16 (little
+# padding). Measured on two meetings (67 chunk windows of 25 s): same labels as the full windows, all at 1.00
+# confidence except one window that was 0.50 either way, and 0.89 -> 0.48 s.
+NATIVE_LID_MAX_SECONDS = 15.0
+NATIVE_LID_BATCH_SIZE = 16
 # Windows per GPU-lock hold in request handlers (two encoder batches), so live requests get in between.
 LID_SLICE_WINDOWS = 16
 # A failed load (missing download, no network) is not retried on every request.
@@ -105,6 +121,15 @@ LID_REQUIRED_FILES = (
     "model.safetensors",
 )
 LID_DOWNLOAD_PATTERNS = ["*.json", "merges.txt", "model.safetensors"]
+
+# Cohere 2.0 with detection: the detected languages label every chunk, speaker and turn and cut the superchunks
+# language-pure, but the chunks are decoded with 2.0's own detection (prompt <|unklang|>), not prompted with the
+# label. Measured on the owner's de/en meeting (2026-12-15): prompting with the label translated a short English
+# interjection of a German speaker into German ("Yeah, what's your point?" -> "was ist dein Punkt?") and dropped
+# a crosstalk phrase labelled Japanese; decoding with its own detection kept both and was 30 % faster (one job, no
+# per-language split). On single-language files both were word for word the same. Without any detection
+# (cohere_language_detection off) 2.0 lost a whole sentence at a de->en chunk boundary, so the language-pure cut stays.
+COHERE_V2_PROMPT_DETECTED_LANGUAGE = False
 
 SOURCE_DETECTED = "detected"
 SOURCE_MAJORITY = "majority"
@@ -135,6 +160,8 @@ _lid_components: Dict[str, Any] = {
     "language_token_ids": None,
     "start_token_id": None,
     "batch_size": LID_BATCH_SIZE,
+    # True while Cohere 2.0 detects with its own (ASR) weights; "model" then stays None.
+    "native": False,
 }
 # The last failed load: key (model id, cache root), the error and when, so it is logged once and retried late.
 _lid_failure: Dict[str, Any] = {"key": None, "error": None, "at": 0.0}
@@ -142,10 +169,48 @@ _lid_failure: Dict[str, Any] = {"key": None, "error": None, "at": 0.0}
 _lid_download_lock = threading.Lock()
 
 
+def native_detection_configured() -> bool:
+    """Whether the configured ASR model is Cohere 2.0, which then is its own detector (no Whisper)."""
+
+    with settings_lock:
+        return uses_cohere_v2_backend(str(current_settings.get("local_model") or ""))
+
+
 def configured_lid_model() -> str:
+    if native_detection_configured():
+        return COHERE_V2_MODEL_ID
     with settings_lock:
         configured = str(current_settings.get("language_detection_model") or "").strip()
     return configured if configured in LANGUAGE_DETECTION_MODEL_OPTIONS.values() else DEFAULT_LANGUAGE_DETECTION_MODEL
+
+
+def _native_asr_components() -> Optional[tuple[Any, Any]]:
+    """(model, processor) of the loaded Cohere 2.0 ASR model, or None while another model (or none) is loaded."""
+
+    components = local_model_components
+    if components.get("model_backend") != "cohere_transcribe_v2":
+        return None
+    model, processor = components.get("model"), components.get("processor")
+    if model is None or processor is None:
+        return None
+    return model, processor
+
+
+def _native_token_ids(processor: Any) -> list[int]:
+    """Cohere 2.0's 14 language token ids in COHERE_LANGUAGE_CODES order (cached per processor)."""
+
+    cached = _lid_components.get("language_token_ids")
+    if _lid_components.get("native") and _lid_components.get("start_token_id") == id(processor) and cached:
+        return cached
+    tokenizer = processor.tokenizer
+    unknown = getattr(tokenizer, "unk_token_id", None)
+    language_ids = [tokenizer.convert_tokens_to_ids(f"<|{code}|>") for code in COHERE_LANGUAGE_CODES]
+    if any(token is None or token == unknown for token in language_ids):
+        raise RuntimeError("Tokenizer of Cohere Transcribe 2.0 lacks one of the 14 language tokens.")
+    language_ids = [int(token) for token in language_ids]
+    # start_token_id holds the processor's identity in native mode (there is no start token to remember).
+    _lid_components.update({"language_token_ids": language_ids, "start_token_id": id(processor)})
+    return language_ids
 
 
 def _cache_root() -> str:
@@ -181,6 +246,7 @@ def _clear_components() -> None:
             "language_token_ids": None,
             "start_token_id": None,
             "batch_size": LID_BATCH_SIZE,
+            "native": False,
         }
     )
 
@@ -239,6 +305,9 @@ def prepare_lid_model() -> bool:
     failure is logged once and not retried for LID_RETRY_AFTER_SECONDS.
     """
 
+    if native_detection_configured():
+        # Cohere 2.0 detects with its own weights: nothing to download.
+        return True
     model_id = configured_lid_model()
     cache_root = _cache_root()
     if (
@@ -322,9 +391,40 @@ def _move_model(target_device: torch.device) -> bool:
     return True
 
 
+def _ensure_native() -> bool:
+    """Switch to Cohere 2.0's own weights (caller holds ``_lid_lock``). False while 2.0 is not the loaded model.
+
+    A Whisper detector loaded before is dropped so its VRAM goes back to the card. No retry pause: the ASR model
+    is loaded by the model selection, not here, and detection works the moment it is there.
+    """
+
+    if _lid_components["model"] is not None:
+        _clear_components()
+        _release_cuda_pool()
+    asr = _native_asr_components()
+    if asr is None:
+        _lid_failure.update(
+            {
+                "key": (COHERE_V2_MODEL_ID, _cache_root()),
+                "error": "Cohere Transcribe 2.0 is not loaded (yet).",
+                "at": 0.0,
+            }
+        )
+        return False
+    if not _lid_components["native"]:
+        _lid_components.update({"native": True, "model_id": COHERE_V2_MODEL_ID, "batch_size": NATIVE_LID_BATCH_SIZE})
+        print("[INFO-LID] Spracherkennung: Cohere Transcribe 2.0 erkennt selbst (kein Zusatzmodell).", file=sys.stderr)
+    _lid_failure.update({"key": None, "error": None, "at": 0.0})
+    return True
+
+
 def _ensure_loaded() -> bool:
     """Load or follow the configured model and device. Caller holds ``_lid_lock``."""
 
+    if native_detection_configured():
+        return _ensure_native()
+    if _lid_components["native"]:
+        _clear_components()
     model_id = configured_lid_model()
     cache_root = _cache_root()
     if _lid_components["model"] is not None:
@@ -392,7 +492,10 @@ def lid_status() -> Dict[str, Any]:
     key = (model_id, _cache_root())
     # No _lid_lock: this runs on the event loop (GET /v2/capabilities) and must not wait for a detection
     # that holds the lock on the GPU thread. Single dict reads are atomic; a stale answer is harmless.
-    loaded = _lid_components["model"] is not None and _lid_components["model_id"] == model_id
+    if native_detection_configured():
+        loaded = _native_asr_components() is not None
+    else:
+        loaded = _lid_components["model"] is not None and _lid_components["model_id"] == model_id
     error = _lid_failure["error"] if _lid_failure["key"] == key else None
     return {"model": model_id, "loaded": loaded, "error": error}
 
@@ -402,16 +505,22 @@ def apply_lid_device_setting() -> bool:
 
     A changed device moves the weights; a changed model, detection switched off or an ASR model other than Cohere
     unloads the old one so its VRAM is free (the next detection loads what is configured then). A not yet loaded model needs nothing.
+    With Cohere 2.0 a Whisper detector is unloaded as well: 2.0 is its own detector.
     Returns True when something changed. Never touches the ASR model.
     """
 
     with settings_lock:
         enabled = current_settings.get("cohere_language_detection", True) is True
-        # Only Cohere uses the detector; after a switch to Whisper or Parakeet its VRAM goes back to the card.
-        enabled = enabled and uses_cohere_backend(str(current_settings.get("local_model") or ""))
+        # Only Cohere 03-2026 uses a separate detector; after a switch to Cohere 2.0, Whisper or Parakeet its VRAM
+        # goes back to the card.
+        local_model = str(current_settings.get("local_model") or "")
+        enabled = enabled and uses_language_detection_backend(local_model) and not uses_cohere_v2_backend(local_model)
     with _lid_lock:
         # A new choice gets a fresh load attempt instead of waiting out the previous model's retry pause.
         _lid_failure.update({"key": None, "error": None, "at": 0.0})
+        if _lid_components["native"]:
+            _clear_components()
+            return False
         if _lid_components["model"] is None:
             return False
         if not enabled or _lid_components["model_id"] != configured_lid_model():
@@ -466,7 +575,8 @@ def lid_features(windows: Sequence[np.ndarray]) -> Optional[LidFeatures]:
     """
 
     extractor = _lid_components["feature_extractor"]
-    if extractor is None or not windows:
+    # Native (Cohere 2.0): its processor builds features and prompt together inside the GPU phase.
+    if extractor is None or not windows or _lid_components["native"]:
         return None
     try:
         return LidFeatures(extractor=extractor, values=_extract_features(extractor, windows))
@@ -475,9 +585,59 @@ def lid_features(windows: Sequence[np.ndarray]) -> Optional[LidFeatures]:
         return None
 
 
+def _native_window(window: np.ndarray) -> np.ndarray:
+    """The middle NATIVE_LID_MAX_SECONDS of a window (16 kHz mono float32)."""
+
+    samples = np.asarray(window, dtype=np.float32).reshape(-1)
+    limit = int(NATIVE_LID_MAX_SECONDS * 16000)
+    if len(samples) <= limit:
+        return samples
+    start = (len(samples) - limit) // 2
+    return samples[start : start + limit]
+
+
+def _run_native_batch(windows: Sequence[np.ndarray]) -> np.ndarray:
+    """Cohere 2.0's language logits [len(windows), 14]: its prompt up to the language slot, one decoder step.
+
+    Caller holds ``_lid_lock`` and the lease. The windows are at most 30 s, below the processor's 35 s chunking, so
+    every window is exactly one row.
+    """
+
+    asr = _native_asr_components()
+    if asr is None:
+        raise LanguageDetectionUnavailable("Cohere Transcribe 2.0 is not loaded (yet).")
+    model, processor = asr
+    language_ids = _native_token_ids(processor)
+    parameter = next(model.parameters())
+    dtype = parameter.dtype if parameter.dtype.is_floating_point else torch.float16
+    inputs = None
+    logits = None
+    try:
+        inputs = processor.apply_transcription_request(
+            [_native_window(window) for window in windows],
+            language=None,
+        ).to(parameter.device, dtype=dtype)
+        if int(inputs["input_features"].shape[0]) != len(windows):
+            raise RuntimeError("Cohere 2.0 cut a language detection window into several chunks.")
+        # The prompt ends with the language slot (<|unklang|>); the logits after the token before it predict it.
+        prefix = inputs["decoder_input_ids"][:, :-1]
+        with torch.inference_mode():
+            logits = model(
+                input_features=inputs["input_features"],
+                attention_mask=inputs["attention_mask"],
+                decoder_input_ids=prefix,
+            ).logits
+            selected = logits[:, -1, language_ids]
+        return selected.detach().to(device="cpu", dtype=torch.float32).numpy()
+    finally:
+        del inputs, logits
+
+
 def _run_batch(windows: Sequence[np.ndarray], precomputed: Optional[torch.Tensor] = None) -> np.ndarray:
     """Language logits [len(windows), 14] for one encoder batch. Caller holds ``_lid_lock`` and the lease."""
 
+    if _lid_components["native"]:
+        return _run_native_batch(windows)
     model = _lid_components["model"]
     device: torch.device = _lid_components["device"]
     dtype: torch.dtype = _lid_components["dtype"]
@@ -516,7 +676,10 @@ def detect_languages(windows: Sequence[np.ndarray], features: Optional[LidFeatur
             raise LanguageDetectionUnavailable(
                 f"Language detection model '{configured_lid_model()}' is unavailable: {_lid_failure['error']}"
             )
-        device: torch.device = _lid_components["device"]
+        device: torch.device = _lid_components["device"] or torch.device("cpu")
+        if _lid_components["native"]:
+            asr = _native_asr_components()
+            device = next(asr[0].parameters()).device if asr is not None else device
         precomputed = (
             features.values
             if features is not None
@@ -524,6 +687,11 @@ def detect_languages(windows: Sequence[np.ndarray], features: Optional[LidFeatur
             and int(features.values.shape[0]) == len(items)
             else None
         )
+        order = list(range(len(items)))
+        if _lid_components["native"]:
+            # Similar lengths share a batch: the encoder runs over the longest one's padding.
+            order.sort(key=lambda index: min(len(items[index]), int(NATIVE_LID_MAX_SECONDS * 16000)))
+            items = [items[index] for index in order]
         results: List[LidResult] = []
         with shared_gpu_lease():
             position = 0
@@ -545,7 +713,10 @@ def detect_languages(windows: Sequence[np.ndarray], features: Optional[LidFeatur
                     raise
                 results.extend(_logits_to_result(row) for row in logits)
                 position += len(current)
-    return results
+    restored: List[Optional[LidResult]] = [None] * len(results)
+    for result, index in zip(results, order):
+        restored[index] = result
+    return restored  # type: ignore[return-value]
 
 
 # ---------------------------------------------------------------------------
@@ -810,6 +981,11 @@ async def detect_windows(gpu_lock: asyncio.Lock, windows: Sequence[np.ndarray]) 
             f"Language detection model '{configured_lid_model()}' is unavailable: {_lid_failure['error']}"
         )
     items = list(windows)
+    order = list(range(len(items)))
+    if native_detection_configured():
+        # Slices of similar lengths: Cohere 2.0's encoder pays for every batch's padding (see detect_languages).
+        order.sort(key=lambda index: min(len(items[index]), int(NATIVE_LID_MAX_SECONDS * 16000)))
+        items = [items[index] for index in order]
     results: List[LidResult] = []
     for start in range(0, len(items), LID_SLICE_WINDOWS):
         part = items[start : start + LID_SLICE_WINDOWS]
@@ -820,7 +996,10 @@ async def detect_windows(gpu_lock: asyncio.Lock, windows: Sequence[np.ndarray]) 
         function = detect_languages if features is None else functools.partial(_detect_with_features, features=features)
         parts = await run_sliced_gpu_phase(gpu_lock, part, function, LID_SLICE_WINDOWS)
         results.extend(result for chunk in parts for result in chunk)
-    return results
+    restored: List[Optional[LidResult]] = [None] * len(results)
+    for result, index in zip(results, order):
+        restored[index] = result
+    return restored  # type: ignore[return-value]
 
 
 def _detect_with_features(windows: Sequence[np.ndarray], features: LidFeatures) -> List[LidResult]:
@@ -1055,6 +1234,10 @@ async def submit_by_language(
             return uuid.uuid4().hex
         return request_id if index == 0 else f"{request_id}#{index}"
 
+    if uses_cohere_v2_backend(str(processing_key[0])) and not COHERE_V2_PROMPT_DETECTED_LANGUAGE:
+        # The labels stay the caller's; the model decodes every chunk with its own detection, as one job (the key
+        # keeps the request's language: "auto" when detection ran, never a detected one).
+        languages = None
     if not languages:
         return await batch_manager.submit_job(segments, token(), processing_key)
     distinct = list(dict.fromkeys(languages))

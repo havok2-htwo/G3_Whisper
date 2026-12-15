@@ -24,7 +24,8 @@ fail() {
 
 choose_python() {
   local candidate
-  for candidate in python3.10 python3 python; do
+  # transformers 5 (Cohere Transcribe 2.0) needs Python >= 3.11; 3.13 matches the Docker image.
+  for candidate in python3.13 python3.12 python3.11 python3 python; do
     if command -v "$candidate" >/dev/null 2>&1; then
       printf '%s\n' "$candidate"
       return 0
@@ -93,6 +94,10 @@ if [[ "$NEEDS_SETUP" -eq 1 ]]; then
   "$VENV_PYTHON" -m pip install --upgrade pip setuptools wheel || fail "pip-Update fehlgeschlagen."
 
   install_torch_stack || fail "PyTorch-Installation fehlgeschlagen."
+fi
+
+if [[ -x "$VENV_PYTHON" ]] && ! "$VENV_PYTHON" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)'; then
+  fail "Die venv in \"$VENV_DIR\" nutzt Python < 3.11, transformers 5 braucht 3.11 oder neuer. Ordner umbenennen (z. B. venv310) und erneut starten."
 fi
 
 if [[ -x "$VENV_PYTHON" && "$NEEDS_PY_DEPS" -eq 0 ]]; then

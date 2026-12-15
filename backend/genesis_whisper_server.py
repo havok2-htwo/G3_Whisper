@@ -90,10 +90,15 @@ def _warmup_local_asr() -> None:
         # load_local_asr_model auf diesem GPU-Thread gecaptured; hier nur der Status.
         graph_stats = get_cohere_inference_patch_stats()
         if graph_stats and graph_stats.get("graphs"):
+            # 03-2026 counts encoder and decoder replays apart; 2.0 replays whole decoding runs.
+            replays = (
+                f"Encoder/Decoder {graph_stats['encoder_graph']}/{graph_stats['decoder_graph']}"
+                if "encoder_graph" in graph_stats
+                else f"{graph_stats.get('replays', 0)}"
+            )
             print(
                 f"[WARMUP] Cohere CUDA-Graphs: {graph_stats['graphs']} Graphen, "
-                f"{graph_stats['graph_memory_mb']} MB, Replays Encoder/Decoder "
-                f"{graph_stats['encoder_graph']}/{graph_stats['decoder_graph']}.",
+                f"{graph_stats['graph_memory_mb']} MB, Replays {replays}.",
                 file=sys.stderr,
             )
     except Exception as exc:
@@ -131,11 +136,14 @@ def _warmup_redimnet() -> None:
 
 def _lid_warmup_wanted() -> bool:
     """Only Cohere needs detection (Whisper detects itself, Parakeet ignores the language), and only while
-    cohere_language_detection is on."""
+    cohere_language_detection is on. Cohere 2.0 is its own detector: its warmup primes the language-slot pass."""
 
-    from .genesis_whisper_server_globals import cohere_language_detection_enabled, uses_cohere_backend
+    from .genesis_whisper_server_globals import cohere_language_detection_enabled, uses_language_detection_backend
 
-    return uses_cohere_backend(str(current_settings.get("local_model") or "")) and cohere_language_detection_enabled()
+    return (
+        uses_language_detection_backend(str(current_settings.get("local_model") or ""))
+        and cohere_language_detection_enabled()
+    )
 
 
 def _prepare_lid() -> None:
@@ -158,11 +166,11 @@ def _warmup_lid() -> None:
     """
 
     try:
-        from .genesis_whisper_server_globals import uses_cohere_backend
+        from .genesis_whisper_server_globals import uses_language_detection_backend
         from .genesis_whisper_server_lid import configured_lid_model, detect_languages, load_lid_model
 
         if not _lid_warmup_wanted():
-            if uses_cohere_backend(str(current_settings.get("local_model") or "")):
+            if uses_language_detection_backend(str(current_settings.get("local_model") or "")):
                 print("[WARMUP-LID] Spracherkennung abgeschaltet -> uebersprungen.", file=sys.stderr)
             return
         print(f"[WARMUP-LID] Lade Spracherkennung '{configured_lid_model()}' ...", file=sys.stderr)

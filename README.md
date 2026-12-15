@@ -9,6 +9,8 @@ It provides a simple upload API for audio and video files, features a protected 
 
 - Whisper models via Hugging Face `transformers`
 - `CohereLabs/cohere-transcribe-03-2026` (default on first start)
+- `CohereLabs/cohere-transcribe-2.0` (Cohere Transcribe 2.0, successor of 03-2026: same 2B size, not gated, its own
+  language detection; native in `transformers` >= 5.27, which needs Python >= 3.11; see "Cohere Transcribe 2.0" below)
 - `istupakov/parakeet-tdt-0.6b-v3-onnx` (NVIDIA Parakeet TDT 0.6B v3 as ONNX, run through `onnx-asr`; see "Parakeet (ONNX)" below)
 
 Cohere Transcribe is a gated model: accept its license at [https://huggingface.co/CohereLabs/cohere-transcribe-03-2026](https://huggingface.co/CohereLabs/cohere-transcribe-03-2026) with the Hugging Face account whose token you configure, otherwise the download fails.
@@ -438,6 +440,7 @@ The current ASR model list is maintained centrally in [backend/genesis_whisper_s
 
 Currently available:
 
+- `CohereLabs/cohere-transcribe-2.0` (label "Cohere Transcribe 2.0 (2B)")
 - `CohereLabs/cohere-transcribe-03-2026`
 - `istupakov/parakeet-tdt-0.6b-v3-onnx` (Parakeet TDT 0.6B v3, ONNX; label "Parakeet TDT 0.6B v3 (ONNX)")
 - `openai/whisper-large-v3-turbo`
@@ -446,6 +449,50 @@ Currently available:
 - `openai/whisper-small`
 - `openai/whisper-base`
 - `openai/whisper-tiny`
+
+### Cohere Transcribe 2.0
+
+`CohereLabs/cohere-transcribe-2.0` (Apache 2.0, not gated, 2.15B parameters, the same 48-layer encoder and small
+decoder as 03-2026) loads through the native `transformers` class `CohereAsrV2ForConditionalGeneration` (no remote
+code), bf16 or fp16, sdpa attention. It knows the same 14 languages and adds its own language detection: the prompt
+slot `<|unklang|>` lets the model decide, but it does not say which language it chose.
+
+- **Language detection without Whisper:** with `auto` and `cohere_language_detection` on, 2.0 is its own detector.
+  One encoder pass plus one decoder step over its prompt up to the language slot gives a softmax over the 14 language
+  tokens; windows are cut to their middle 15 s, sorted by length and batched by 16. No Whisper model is downloaded or
+  loaded. On the owner's de/en meeting it agreed with whisper-base on all 30 s windows and was right on the 2-4 s crops
+  where whisper-base read German as en/ar/zh/ko/pt.
+- **Labels, not prompts:** the detected languages label clips, chunks, speakers and turns and cut long files at
+  language changes (as with 03-2026), but the text is decoded with 2.0's own detection (one job, key `auto`). Prompting
+  each chunk with its label translated a short English interjection of a German speaker into German; 2.0's own
+  detection kept it ("Yeah, what's your point?"). Without any detection 2.0 lost a sentence at a de/en chunk boundary,
+  so the language cut stays on by default. `COHERE_V2_PROMPT_DETECTED_LANGUAGE` in
+  [backend/genesis_whisper_server_lid.py](x:/dev/G3_WHISPER/backend/genesis_whisper_server_lid.py) switches back to prompting.
+- **Decoding:** `verbatim` mode (keeps fillers like 03-2026), at most 16 rows per call, the processor chunks items over
+  35 s itself, `max_new_tokens` = 10 per second of the longest row + 24 (a 9 ms tail piece otherwise ran to the 512-token
+  limit and stalled its whole batch).
+- **CUDA graphs** (`cohere_cuda_graphs`, default on): 2.0 decodes on a static KV cache compiled with the `cudagraphs`
+  backend of `torch.compile` (no Triton needed). Batches are padded to 1/2/4/8/16 rows and 10/20/35 s; all 15 shapes are
+  recorded at load (about 35 s, about 1.2 GB). Larger batches and any failure decode eager
+  ([backend/genesis_whisper_server_cohere_v2_graphs.py](x:/dev/G3_WHISPER/backend/genesis_whisper_server_cohere_v2_graphs.py)).
+  About 1 in 12 texts differs from eager decoding in a single word, either way.
+
+Measured on the RTX 5090 (2026-12-15, server, warm wall time; A = 03-2026 fp16 with CUDA graphs + whisper-base,
+2.0 = bf16 with CUDA graphs and native detection):
+
+| Request | A | 2.0 | 2.0 eager |
+|---|---|---|---|
+| `transcript`, de/en meeting 10 min | 3.43 s | 3.62 s | 5.96 s |
+| `diarization`, same | 10.47 s | 10.92 s | 14.53 s |
+| `transcript`, English 5.4 min | 2.05 s | 2.50 s | 3.49 s |
+| `transcript`, German 17.8 min | 5.12 s | 6.54 s | 10.9 s |
+| `diarization`, same | 17.06 s | 17.93 s | 22.93 s |
+| `transcript` + `speaker_turns`, 60 s live section | 0.98-1.14 s | 1.19-1.50 s | 1.84-2.64 s |
+| `transcript`, 4-15 s clip | 0.57-0.63 s | 0.74-0.82 s | 0.88-1.11 s |
+
+Quality on the de/en meeting: A hallucinated an English sentence in German speech, translated an English interjection
+into German and misheard names; 2.0 kept both languages and the names. On the single-language files 2.0 with and
+without graphs gave the same words (99.7-100 %). Whole-card VRAM at idle after startup: 7.4 GB (A 7.7 GB, 2.0 eager 6.8 GB).
 
 ### Cohere Language Detection
 
@@ -465,6 +512,7 @@ one encoder pass per 30 s window, one decoder step, a softmax over only the 14 C
   (same batched pass) reaches 0.85 for another language runs in that language (mixed diarization clusters, a speaker switching
   for a sentence). WXC chunks are cut at language changes, a single-language file is chunked exactly as before.
 - An explicit language always wins. Whisper detects by itself, Parakeet ignores the language: neither runs detection.
+  Cohere 2.0 is its own detector (see "Cohere Transcribe 2.0"); the rest of this section is the same for it.
 - The detector loads from the model cache (downloaded on first use on a worker thread, outside the GPU lock), follows
   `local_gpu_device` (FP16 on CUDA, FP32 on CPU), runs under the GPU lock in slices (features computed outside it) and is warmed at startup when Cohere
   is active; it is unloaded when another ASR model is selected. If it cannot be loaded, Cohere falls back to `de`

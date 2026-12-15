@@ -52,7 +52,7 @@ class ModelFieldTests(unittest.TestCase):
 
     def test_fields_match_what_each_backend_reads(self) -> None:
         fields = storage.MODEL_SETTINGS_FIELDS
-        self.assertEqual(set(fields), {"whisper", "cohere_transcribe", "parakeet"})
+        self.assertEqual(set(fields), {"whisper", "cohere_transcribe", "cohere_transcribe_v2", "parakeet"})
         self.assertIn("cohere_cuda_graphs", fields["cohere_transcribe"])
         self.assertNotIn("cohere_cuda_graphs", fields["whisper"])
         for field in ("local_model_precision", "transcription_language", "cohere_cuda_graphs"):

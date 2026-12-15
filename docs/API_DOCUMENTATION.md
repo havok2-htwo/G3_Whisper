@@ -110,6 +110,14 @@ result is always a language Cohere accepts. An explicit language (request or
 server setting) always wins and runs no detection; Whisper and Parakeet backends
 never run it.
 
+On `CohereLabs/cohere-transcribe-2.0` the model itself is the detector (no
+Whisper model, `models.asr.language_detection.model` and
+`language.detection.model` name `CohereLabs/cohere-transcribe-2.0`). The
+detected languages label the results and cut long files at language changes as
+below, but the text is decoded with the model's own detection, so a short
+interjection in another language stays in that language. Results report the
+detected languages; with detection off they report `auto`.
+
 - `transcript` / `transcript_embedding`: a clip up to 60 s gets one decision
   (one window up to 30 s, two windows pooled for 30-60 s). A longer file is
   detected per speech piece in one batched pass: every Silero speech region the

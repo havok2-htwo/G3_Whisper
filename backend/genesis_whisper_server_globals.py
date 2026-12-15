@@ -25,11 +25,21 @@ COHERE_FALLBACK_LANGUAGE = "de"
 COHERE_MODEL_ID = "CohereLabs/cohere-transcribe-03-2026"
 # Gated repo: the license must be accepted here with the account whose token is configured.
 COHERE_MODEL_URL = f"https://huggingface.co/{COHERE_MODEL_ID}"
+# Successor of 03-2026 (2.15B, Apache 2.0, not gated), native in transformers >= 5.27 (no remote code). It detects
+# the spoken language itself (prompt <|unklang|>) but does not return it, see genesis_whisper_server_lid.
+COHERE_V2_MODEL_ID = "CohereLabs/cohere-transcribe-2.0"
+COHERE_V2_MODEL_URL = f"https://huggingface.co/{COHERE_V2_MODEL_ID}"
 # ONNX export of NVIDIA's Parakeet TDT 0.6B v3, run through onnx-asr (no PyTorch weights involved).
 PARAKEET_MODEL_ID = "istupakov/parakeet-tdt-0.6b-v3-onnx"
 PARAKEET_ONNX_MODEL_NAME = "nemo-parakeet-tdt-0.6b-v3"
 
 LOCAL_ASR_MODEL_SPECS: Dict[str, Dict[str, Any]] = {
+    "Cohere Transcribe 2.0 (2B)": {
+        "value": COHERE_V2_MODEL_ID,
+        "backend": "cohere_transcribe_v2",
+        "default_language": "auto",
+        "approx_size_gb": 4.3,
+    },
     "Cohere Transcribe 03/2026": {
         "value": COHERE_MODEL_ID,
         "backend": "cohere_transcribe",
@@ -84,8 +94,9 @@ LOCAL_ASR_MODEL_MAP: Dict[str, str] = {
 }
 
 SUPPORTED_LANGUAGE_OPTIONS: Dict[str, str] = {
-    # Whisper detects the language itself; Cohere cannot, so with auto it asks the language detection model
+    # Whisper detects the language itself; Cohere 03-2026 cannot, so with auto it asks the language detection model
     # (cohere_language_detection, genesis_whisper_server_lid) and falls back to COHERE_FALLBACK_LANGUAGE.
+    # Cohere 2.0 detects by itself as well; with detection on it also serves as its own detection model.
     "Auto detect": "auto",
     "German (de)": "de",
     "English (en)": "en",
@@ -157,6 +168,20 @@ def uses_cohere_backend(model_id: str) -> bool:
     return get_local_model_backend(model_id) == "cohere_transcribe"
 
 
+def uses_cohere_v2_backend(model_id: str) -> bool:
+    return get_local_model_backend(model_id) == "cohere_transcribe_v2"
+
+
+def uses_language_detection_backend(model_id: str) -> bool:
+    """Backends whose "auto" goes through language detection (genesis_whisper_server_lid) when it is switched on.
+
+    Cohere 03-2026 needs it, it cannot detect a language. Cohere 2.0 could decode "auto" by itself, but detection
+    gives every chunk, speaker and turn its language label (2.0 does not return the one it chose) and cuts
+    language-pure superchunks; its detector is the loaded 2.0 model itself (no extra model).
+    """
+    return uses_cohere_backend(model_id) or uses_cohere_v2_backend(model_id)
+
+
 def uses_parakeet_backend(model_id: str) -> bool:
     return get_local_model_backend(model_id) == "parakeet"
 
@@ -167,7 +192,7 @@ def uses_whole_audio_backend(model_id: str) -> bool:
     Their long recordings are cut into scheduler-visible superchunks, so live requests can run
     between the chunks of a bulk file.
     """
-    return uses_cohere_backend(model_id) or uses_parakeet_backend(model_id)
+    return uses_cohere_backend(model_id) or uses_cohere_v2_backend(model_id) or uses_parakeet_backend(model_id)
 
 
 def cohere_language_detection_enabled() -> bool:
@@ -179,11 +204,12 @@ def cohere_language_detection_enabled() -> bool:
 def language_detection_applies(model_id: str, language: str | None) -> bool:
     """Whether a request has to run language detection before ASR.
 
-    Only Cohere needs it: it cannot detect a language and takes one as its decoder prompt. ``language`` is the
-    request's override or, without one, the server setting; anything but "auto" is an explicit choice and wins.
-    Whisper detects by itself and Parakeet ignores the language, so both keep "auto" untouched.
+    Only Cohere needs it: 03-2026 cannot detect a language and takes one as its decoder prompt, 2.0 gets its labels
+    and language-pure chunks from it (uses_language_detection_backend). ``language`` is the request's override or,
+    without one, the server setting; anything but "auto" is an explicit choice and wins. Whisper detects by itself
+    and Parakeet ignores the language, so both keep "auto" untouched.
     """
-    if not uses_cohere_backend(model_id):
+    if not uses_language_detection_backend(model_id):
         return False
     if (language or "auto").strip().lower() != "auto":
         return False
@@ -195,9 +221,12 @@ def get_effective_transcription_language(model_id: str, configured_language: str
 
     ``detection`` says whether Cohere's "auto" is resolved by language detection per request; then "auto" stays
     "auto" here (the request decides). Without it, and always inside the ASR engine (the last-resort guard: a
-    request must never prompt Cohere with "auto"), Cohere's "auto" is COHERE_FALLBACK_LANGUAGE.
+    request must never prompt Cohere 03-2026 with "auto"), its "auto" is COHERE_FALLBACK_LANGUAGE. Cohere 2.0 keeps
+    "auto": without detection it decodes with its own language identification (prompt <|unklang|>).
     """
     normalized_language = (configured_language or "auto").strip().lower()
+    if uses_cohere_v2_backend(model_id) and normalized_language == "auto":
+        return "auto"
     if uses_cohere_backend(model_id) and normalized_language == "auto":
         return "auto" if detection else COHERE_FALLBACK_LANGUAGE
     if normalized_language:

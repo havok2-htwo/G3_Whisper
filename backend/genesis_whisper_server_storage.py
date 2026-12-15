@@ -102,6 +102,15 @@ MODEL_SETTINGS_FIELDS: Dict[str, Tuple[str, ...]] = {
         "cohere_language_detection",
         "language_detection_model",
     ),
+    # Cohere 2.0 is its own language detector (no detection model to choose); its CUDA graphs are the bucketed
+    # static-cache decoding of genesis_whisper_server_cohere_v2_graphs.
+    "cohere_transcribe_v2": _COMMON_MODEL_FIELDS
+    + (
+        "local_model_precision",
+        "transcription_language",
+        "cohere_cuda_graphs",
+        "cohere_language_detection",
+    ),
     "parakeet": _COMMON_MODEL_FIELDS,
 }
 SERVICE_SETTINGS_FIELDS: Tuple[str, ...] = (

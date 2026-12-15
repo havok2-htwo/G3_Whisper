@@ -51,6 +51,7 @@ from .genesis_whisper_server_globals import (
     settings_lock,
     transcription_history,
     uses_cohere_backend,
+    uses_cohere_v2_backend,
     uses_parakeet_backend,
     uses_whole_audio_backend,
 )
@@ -483,6 +484,8 @@ def _benchmark_workflow(model_id: str) -> str:
         return "parakeet_audio_batch"
     if uses_cohere_backend(model_id):
         return "cohere_audio_batch"
+    if uses_cohere_v2_backend(model_id):
+        return "cohere_v2_audio_batch"
     return "whisper_chunk_queue"
 
 
