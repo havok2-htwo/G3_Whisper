@@ -55,8 +55,9 @@ export function toLoadedModels(entries: ServedEntry[]): LoadedModelEntry[] {
   return entries.map((entry) => ({ ...entry }) as LoadedModelEntry);
 }
 
-// Setting value (local_model_precision) → torch dtype name the server reports as `precision`.
+// Setting value (local_model_precision) → torch dtype name, the spelling the Precision column and the editor use.
 const PRECISION_DTYPE: Record<string, string> = { bf16: "bfloat16", fp16: "float16", fp32: "float32" };
+const PRECISION_LABEL: Record<string, string> = { ...PRECISION_DTYPE, int8_bnb: "int8 (bitsandbytes)" };
 
 export function servedStates(models: ManagedModel[], settings: AdminSettings, devices: AdminOption[]): ServedModelState[] {
   const byId = new Map(models.map((model) => [model.id, model]));
@@ -72,22 +73,30 @@ export function servedStates(models: ManagedModel[], settings: AdminSettings, de
     let precision = model.precision ?? null;
     let requestedPrecision: string | null = null;
     let precisionNote: string | null = null;
-    const requested = model.requested_precision ?? null;
+    const deviceId = model.device ?? (entry.local_gpu_device || settings.local_gpu_device || null);
+    const device = devices.find((option) => option.value === deviceId);
+    let requested = model.requested_precision ?? null;
+    if (!precision && state === "loading" && model.backend !== "parakeet") {
+      // Still loading: no weights to read the dtype from yet. Show what the load produces, so a bf16 setting on a card
+      // without bf16 reads "bfloat16 → float16" here too, not the raw setting.
+      requested = String(entry.local_model_precision || settings.local_model_precision || "") || null;
+      const wanted = requested ? PRECISION_DTYPE[requested] : undefined;
+      if (wanted) precision = requested === "bf16" && device?.bf16 === false ? "float16" : wanted;
+    }
     if (requested && precision) {
       const wanted = PRECISION_DTYPE[requested];
       if (wanted && wanted !== precision) {
         requestedPrecision = wanted;
-        const device = devices.find((option) => option.value === model.device);
         precisionNote =
           requested === "bf16" && device?.bf16 === false
-            ? `${device.label} has no bf16: loaded in ${precision}`
-            : model.device === "cpu"
+            ? `${shortDeviceLabel(device.label)} has no bf16: ${state === "loading" ? "loads" : "loaded"} in ${precision}`
+            : deviceId === "cpu"
               ? `The CPU runs ${precision}`
               : `Requested ${wanted}, loaded in ${precision}`;
       } else if (!wanted) {
         // int8 (bitsandbytes) and fp8 compute in a float dtype: show the setting, the dtype in the title.
         precisionNote = `Computes in ${precision}`;
-        precision = requested === "int8_bnb" ? "int8 (bitsandbytes)" : requested;
+        precision = PRECISION_LABEL[requested] ?? requested;
       }
     }
     return [
@@ -124,7 +133,7 @@ export function servedFields(
       kind: "select",
       group: "Hardware",
       role: "device",
-      options: options(available.devices),
+      options: available.devices.map((option) => ({ value: option.value, label: deviceOptionLabel(option.label) })),
       globalValue: settings.local_gpu_device || null,
     },
     {
@@ -137,9 +146,11 @@ export function servedFields(
       options: (entry: ServedEntry) => {
         const device = String(entry.local_gpu_device || settings.local_gpu_device || "");
         const noBf16 = available.devices.find((option) => option.value === device)?.bf16 === false;
-        return available.precisions.map((option) =>
-          noBf16 && option.value === "bf16" ? { value: option.value, label: option.label, disabled: true, note: "no bf16 on this GPU" } : { value: option.value, label: option.label },
-        );
+        // Torch dtype names ("bfloat16"), as in the Precision column and the other G3 servers, not the setting values.
+        return available.precisions.map((option) => {
+          const label = PRECISION_LABEL[option.value] ?? option.label;
+          return noBf16 && option.value === "bf16" ? { value: option.value, label, disabled: true, note: "no bf16 on this GPU" } : { value: option.value, label };
+        });
       },
       globalValue: settings.local_model_precision || null,
     },
@@ -172,7 +183,31 @@ export function servedFields(
   ];
 }
 
-/** "cuda:1" → the server's device label ("GPU 1 · RTX 2070 SUPER · 8 GB"). */
+// The server names a card like nvidia-smi with its memory: "GPU 1 · GeForce RTX 2070 SUPER · 8 GB".
+const MEMORY_SUFFIX = /\s*(?:·\s*\d+(?:\.\d+)?\s*GB|\(\d+(?:\.\d+)?\s*GB\))$/;
+
+function cardName(label: string): string {
+  return label.replace(/(^|·\s*)GeForce\s+/i, "$1");
+}
+
+/** Device column / header spelling: "GPU 1 · RTX 2070 SUPER" (no vendor prefix, no memory size). */
+export function shortDeviceLabel(label: string): string {
+  return cardName(label).replace(MEMORY_SUFFIX, "");
+}
+
+/** Device select spelling, as in the other G3 servers: "GPU 1 · RTX 2070 SUPER (8 GB)". */
+function deviceOptionLabel(label: string): string {
+  const name = cardName(label);
+  const match = /\s*·\s*(\d+(?:\.\d+)?)\s*GB$/.exec(name);
+  return match ? `${name.slice(0, match.index)} (${match[1]} GB)` : name;
+}
+
+/** "cuda:1" → "GPU 1 · RTX 2070 SUPER" for the Device column (the server label without vendor prefix and size). */
 export function deviceLabeler(devices: AdminOption[]) {
-  return (id: string) => devices.find((option) => option.value === id)?.label ?? id;
+  return (id: string) => {
+    const option = devices.find((item) => item.value === id);
+    if (option) return shortDeviceLabel(option.label);
+    const match = /^cuda:(\d+)$/.exec(id);
+    return match ? `GPU ${match[1]}` : id === "cpu" ? "CPU" : id;
+  };
 }

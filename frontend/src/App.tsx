@@ -2023,18 +2023,18 @@ export default function App() {
                 intro={
                   <>
                     <p>
-                      Only the server decides what is loaded: clients use exactly the Loaded models (GET /v1/models lists
-                      them, default first) and never load another one. Requests without a model (or with whisper-1) use the
-                      Default, whatever language they name; a client picks another loaded model by its id
-                      (v1 <code>model</code>, v2 <code>request.model</code>). The Default is the active model: presets and
-                      settings in the Settings tab belong to it.
+                      Loaded models stay in memory and answer requests; a request for any other model gets an error
+                      (model_not_loaded) and loads nothing. The default model answers requests that name no model (or
+                      whisper-1) and is the model the Settings tab edits. Saving applies at once: added models load, removed
+                      ones unload, a model whose overrides changed reloads, the others keep serving.
                     </p>
                     <p>
-                      Downloads and deletes use the saved cache path{" "}
-                      <span className="mono">{savedCachePath || "(default Hugging Face cache)"}</span>. Sizes on disk are
-                      measured; the others (~) are estimates.
-                      {cacheEdited ? " The cache path has unsaved changes in Settings; save them to use the new path here." : ""}
+                      Downloads go to the saved cache path{" "}
+                      <span className="mono">{savedCachePath || "(Hugging Face default)"}</span>.
                     </p>
+                    {cacheEdited ? (
+                      <div className="banner warn">The cache path has unsaved changes in Settings. This list shows the saved path until you save.</div>
+                    ) : null}
                   </>
                 }
                 catalog={servedCatalogModels}
