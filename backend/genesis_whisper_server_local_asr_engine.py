@@ -390,13 +390,21 @@ def _prepare_model_loading_options(device_selection: str, model_precision: str) 
     torch_dtype = _resolve_requested_torch_dtype(model_precision, use_gpu, target_device)
 
     if use_gpu:
-        try:
-            import flash_attn  # noqa: F401
+        if not _device_supports_bf16(target_device):
+            # FlashAttention 2 needs Ampere (compute capability 8.0) like bf16; a pre-Ampere second card such as
+            # the RTX 2070 SUPER would fail every request with "FlashAttention only supports Ampere GPUs or newer".
+            print(
+                f"[INFO] Optimierung: GPU '{target_device}' ist vor Ampere, Flash Attention 2 geht dort nicht. 'sdpa' wird verwendet.",
+                file=sys.stderr,
+            )
+        else:
+            try:
+                import flash_attn  # noqa: F401
 
-            attn_implementation = "flash_attention_2"
-            print("[INFO] Optimierung: Flash Attention 2 wird verwendet.", file=sys.stderr)
-        except ImportError:
-            print("[INFO] Optimierung: 'flash-attn' nicht gefunden. Standard 'sdpa' wird verwendet.", file=sys.stderr)
+                attn_implementation = "flash_attention_2"
+                print("[INFO] Optimierung: Flash Attention 2 wird verwendet.", file=sys.stderr)
+            except ImportError:
+                print("[INFO] Optimierung: 'flash-attn' nicht gefunden. Standard 'sdpa' wird verwendet.", file=sys.stderr)
 
     return use_gpu, target_device, torch_dtype, attn_implementation
 
