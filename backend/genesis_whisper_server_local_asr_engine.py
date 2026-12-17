@@ -5,6 +5,7 @@ import os
 import sys
 import time
 import traceback
+from contextlib import nullcontext
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
@@ -588,8 +589,16 @@ def _build_model_kwargs(
     return model_kwargs
 
 
-def _maybe_compile_whisper_model(model, use_gpu: bool):
+def _maybe_compile_whisper_model(model, use_gpu: bool, target_device: Optional[str] = None):
     if not use_gpu:
+        return model
+    if target_device is not None and not _device_supports_bf16(target_device):
+        # Pre-Ampere card (RTX 2070 SUPER): the reduce-overhead CUDA graphs of a compiled Whisper failed there
+        # (overwritten graph outputs, then assertions), eager runs fine. Measured on Optimus 17.12.2026.
+        print(
+            f"[INFO] Optimierung: GPU '{target_device}' ist vor Ampere, torch.compile() wird dort nicht verwendet.",
+            file=sys.stderr,
+        )
         return model
 
     try:
@@ -779,7 +788,7 @@ def _load_into_slot(
                 model.to(target_device)
             if not uses_bnb_quantization:
                 uncompiled_model = model
-                model = _maybe_compile_whisper_model(model, use_gpu)
+                model = _maybe_compile_whisper_model(model, use_gpu, target_device)
                 compiled = model is not uncompiled_model
 
         model.eval()
@@ -1051,8 +1060,23 @@ def transcribe_local_asr_batch(
 
     if model_backend == "parakeet":
         return _transcribe_parakeet_batch(model, audio_batch)
-    if model_backend == "cohere_transcribe_v2":
-        return _transcribe_cohere_v2_batch(
-            processor, model, audio_batch, language=language, batch_size=batch_size, graphs=components.get("cohere_graphs")
-        )
-    return _transcribe_whisper_batch(processor, model, audio_batch, language=language, batch_size=batch_size)
+    # PyTorch picks the SDPA kernel by the CURRENT cuda device, not the device of the tensors: a model on cuda:1
+    # (RTX 2070 SUPER) run while cuda:0 (RTX 3090) is current got the Ampere-only flash kernel and failed with
+    # "FlashAttention only supports Ampere GPUs or newer". Run every model with its own card current.
+    with _model_cuda_device(model):
+        if model_backend == "cohere_transcribe_v2":
+            return _transcribe_cohere_v2_batch(
+                processor, model, audio_batch, language=language, batch_size=batch_size, graphs=components.get("cohere_graphs")
+            )
+        return _transcribe_whisper_batch(processor, model, audio_batch, language=language, batch_size=batch_size)
+
+
+def _model_cuda_device(model):
+    """torch.cuda.device(<the model's card>) for a CUDA model, otherwise a no-op context."""
+    try:
+        device, _ = _get_model_device_and_dtype(model)
+    except Exception:
+        return nullcontext()
+    if getattr(device, "type", None) == "cuda" and torch.cuda.is_available():
+        return torch.cuda.device(device)
+    return nullcontext()
