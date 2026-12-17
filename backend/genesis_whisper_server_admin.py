@@ -47,6 +47,7 @@ from .genesis_whisper_server_globals import (
     loaded_asr_models,
     LOCAL_ASR_MODEL_MAP,
     migrate_legacy_model_id,
+    model_supported_languages,
     SUPPORTED_LANGUAGE_OPTIONS,
     SUPPORTED_MODEL_PRECISION_OPTIONS,
     settings_lock,
@@ -65,6 +66,7 @@ from .genesis_whisper_server_history import (
     set_history_audio_enabled,
 )
 from .genesis_whisper_server_local_asr_engine import (
+    device_supports_bf16,
     get_last_local_asr_load_error,
     load_local_asr_model,
     loaded_model_identifier,
@@ -285,10 +287,15 @@ def _settings_options() -> Dict[str, List[Dict[str, Any]]]:
         }
         for label, model_id in LOCAL_ASR_MODEL_MAP.items()
     ]
-    devices = [
-        {"label": _device_label(label, DEVICE_MAP_UI_TO_INTERNAL[label]), "value": DEVICE_MAP_UI_TO_INTERNAL[label]}
-        for label in AVAILABLE_DEVICES
-    ]
+    devices = []
+    for label in AVAILABLE_DEVICES:
+        value = DEVICE_MAP_UI_TO_INTERNAL[label]
+        option: Dict[str, Any] = {"label": _device_label(label, value), "value": value}
+        # A pre-Ampere card (RTX 2070 SUPER) has no bf16: the editor does not offer it there, a load falls back to fp16.
+        bf16 = device_supports_bf16(value)
+        if bf16 is not None:
+            option["bf16"] = bf16
+        devices.append(option)
     languages = [{"label": label, "value": value} for label, value in SUPPORTED_LANGUAGE_OPTIONS.items()]
     precisions = [{"label": label, "value": value} for label, value in SUPPORTED_MODEL_PRECISION_OPTIONS.items()]
     return {
@@ -421,9 +428,41 @@ def _fail_over_queued_jobs(request: Request, failed_settings: Dict[str, Any], *,
                 )
         # The failed model's own language goes back with it, a per-request language stays.
         language = selected_language if processing_key[3] == failed_language else processing_key[3]
+        # A per-request language the default cannot do (uk on Cohere) fails like that request sent directly would,
+        # instead of a transcript in the wrong language.
+        if language and language != "auto" and language not in model_supported_languages(model_id):
+            reason = "is no longer served" if removed else "could not be loaded"
+            raise ModelFailoverError(
+                f"Model '{failed_model}' {reason} and '{model_id}' cannot transcribe language '{language}'. "
+                "Send the request again with a model that can."
+            )
         return model_id, device, cache_path, language, precision
 
     request.app.state.whisper_batch_manager.fail_over_model(failed_model, retarget)
+
+
+def _without_shadowing_default_overrides(
+    merged: Dict[str, Any], previous_settings: Dict[str, Any], payload_data: Dict[str, Any]
+) -> Dict[str, Any]:
+    """The settings form edits the default model: a value it changes replaces the default entry's own override of
+    that key, which would otherwise keep winning (the change would be saved but have no effect). Values the form
+    sends unchanged leave the override alone."""
+
+    changed = {
+        key
+        for key in LOADED_MODEL_OVERRIDE_KEYS
+        if key in payload_data and payload_data[key] != previous_settings.get(key)
+    }
+    default = migrate_legacy_model_id(str(previous_settings.get("local_model") or ""))
+    entries = merged.get("loaded_models")
+    if not changed or not isinstance(entries, list):
+        return merged
+    updated = []
+    for entry in entries:
+        if isinstance(entry, dict) and migrate_legacy_model_id(str(entry.get("id") or "")) == default:
+            entry = {key: value for key, value in entry.items() if key not in changed}
+        updated.append(entry)
+    return {**merged, "loaded_models": updated}
 
 
 def _load_model_for_settings(settings_snapshot: Dict[str, Any]) -> bool:
@@ -825,63 +864,68 @@ def create_admin_api(app: FastAPI) -> FastAPI:
         _: dict[str, str] = Depends(require_admin),
     ):
         if model_select_lock.locked():
-            raise HTTPException(status_code=409, detail="A model selection is running, save again when it has finished.")
+            raise HTTPException(status_code=409, detail="A model selection or another save is running, save again when it has finished.")
 
-        if hasattr(payload, "model_dump"):
-            payload_data = payload.model_dump(exclude_unset=True, exclude_none=True)
-        else:
-            payload_data = payload.dict(exclude_unset=True, exclude_none=True)
+        # Held for the whole save: a served-models apply or a model selection must not run its own apply alongside
+        # this one from an outdated snapshot.
+        async with model_select_lock:
+            if hasattr(payload, "model_dump"):
+                payload_data = payload.model_dump(exclude_unset=True, exclude_none=True)
+            else:
+                payload_data = payload.dict(exclude_unset=True, exclude_none=True)
 
-        # A form loaded before the predecessor model was removed still names it; it means the model that replaced it.
-        expected_local_model = payload_data.pop("expected_local_model", None)
-        if expected_local_model is not None:
-            expected_local_model = migrate_legacy_model_id(expected_local_model)
-        _apply_token_update(payload_data)
+            # A form loaded before the predecessor model was removed still names it; it means the model that replaced it.
+            expected_local_model = payload_data.pop("expected_local_model", None)
+            if expected_local_model is not None:
+                expected_local_model = migrate_legacy_model_id(expected_local_model)
+            _apply_token_update(payload_data)
 
-        with settings_lock:
-            previous_settings = current_settings.copy()
-            # A form of another model holds that model's tuned values, its language included. /transcribe/ and
-            # /v1/audio/transcriptions cannot send a language, so saving it would silently move those clients.
-            if expected_local_model is not None and expected_local_model != previous_settings["local_model"]:
-                raise HTTPException(status_code=409, detail=ACTIVE_MODEL_CHANGED)
-            merged = {**previous_settings, **payload_data}
-            if "local_model" in payload_data:
-                # A new default that is not served yet takes the old default's place in loaded_models.
-                merged = with_default_model(
-                    {**merged, "local_model": previous_settings["local_model"]},
-                    migrate_legacy_model_id(str(payload_data["local_model"])),
-                )
-            merged_settings = normalize_settings(merged)
-            # The previous settings too: when this PUT changes local_model they are what the old model ran with.
-            saved_settings = _store_settings(with_model_profiles(merged_settings, previous_settings, merged_settings))
+            with settings_lock:
+                previous_settings = current_settings.copy()
+                # A form of another model holds that model's tuned values, its language included. /transcribe/ and
+                # /v1/audio/transcriptions cannot send a language, so saving it would silently move those clients.
+                if expected_local_model is not None and expected_local_model != previous_settings["local_model"]:
+                    raise HTTPException(status_code=409, detail=ACTIVE_MODEL_CHANGED)
+                merged = {**previous_settings, **payload_data}
+                if "local_model" not in payload_data:
+                    merged = _without_shadowing_default_overrides(merged, previous_settings, payload_data)
+                if "local_model" in payload_data:
+                    # A new default that is not served yet takes the old default's place in loaded_models.
+                    merged = with_default_model(
+                        {**merged, "local_model": previous_settings["local_model"]},
+                        migrate_legacy_model_id(str(payload_data["local_model"])),
+                    )
+                merged_settings = normalize_settings(merged)
+                # The previous settings too: when this PUT changes local_model they are what the old model ran with.
+                saved_settings = _store_settings(with_model_profiles(merged_settings, previous_settings, merged_settings))
 
-        set_history_audio_enabled(saved_settings.get("debug_retain_history_audio", False) is True)
+            set_history_audio_enabled(saved_settings.get("debug_retain_history_audio", False) is True)
 
-        # Only the models whose load values changed are (re)loaded; the others keep serving.
-        load_results = await _apply_served_models(request, previous_settings, saved_settings)
-        model_settings_changed = bool(load_results) or set(configured_model_ids(previous_settings)) != set(
-            configured_model_ids(saved_settings)
-        )
-        default_model = saved_settings["local_model"]
-        model_loaded = None
-        load_error = None
-        if default_model in load_results:
-            load_error = load_results[default_model]
-            model_loaded = load_error is None
-        elif load_results:
-            model_loaded = all(error is None for error in load_results.values())
-            load_error = next((error for error in load_results.values() if error), None)
+            # Only the models whose load values changed are (re)loaded; the others keep serving.
+            load_results = await _apply_served_models(request, previous_settings, saved_settings)
+            model_settings_changed = bool(load_results) or set(configured_model_ids(previous_settings)) != set(
+                configured_model_ids(saved_settings)
+            )
+            default_model = saved_settings["local_model"]
+            model_loaded = None
+            load_error = None
+            if default_model in load_results:
+                load_error = load_results[default_model]
+                model_loaded = load_error is None
+            elif load_results:
+                model_loaded = all(error is None for error in load_results.values())
+                load_error = next((error for error in load_results.values() if error), None)
 
-        await _reprepare_voice_models(request, previous_settings, saved_settings)
+            await _reprepare_voice_models(request, previous_settings, saved_settings)
 
-        return {
-            "ok": True,
-            "model_reloaded": model_settings_changed,
-            "model_loaded": model_loaded,
-            "load_error": load_error,
-            "load_errors": {model_id: error for model_id, error in load_results.items() if error},
-            **_settings_response(),
-        }
+            return {
+                "ok": True,
+                "model_reloaded": model_settings_changed,
+                "model_loaded": model_loaded,
+                "load_error": load_error,
+                "load_errors": {model_id: error for model_id, error in load_results.items() if error},
+                **_settings_response(),
+            }
 
     # --- Settings presets (built-in GPU tiers + saved ones; loading fills the form, Save applies) ---
     @app.get("/api/admin/settings/presets")

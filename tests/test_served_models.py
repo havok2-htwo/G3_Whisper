@@ -228,7 +228,6 @@ class V1PublicTests(_PublicCase):
             mock.patch.object(api, "submit_by_language", side_effect=fake_submit),
             mock.patch.object(api, "append_history_entry"),
             mock.patch.object(api, "log_transcription"),
-            mock.patch.object(api, "load_local_asr_model", side_effect=AssertionError("a request never loads here")),
         ):
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -275,8 +274,9 @@ class V1PublicTests(_PublicCase):
                 }
             },
         )
+        # Nothing was queued, so the batch worker (the only place a request loads) never sees it; its own guard is
+        # BatchWorkerDefenceTests.
         self.assertEqual(self.keys, [])
-        self.assertNotIn(WHISPER_TINY, loaded_asr_models)
 
     def test_unknown_names_follow_the_fallback_switch(self) -> None:
         self.assertEqual(self.post("my-client-default").status_code, 404)
@@ -294,6 +294,174 @@ class BatchWorkerDefenceTests(_PublicCase):
             with self.assertRaises(engine.ModelNotConfiguredError):
                 api.process_local_asr_batch([np.zeros(16000, dtype=np.float32)], (WHISPER_TINY, "cpu", "", "auto", "fp16"))
         self.assertNotIn(WHISPER_TINY, loaded_asr_models)
+
+
+class RequestPathLoadTests(_PublicCase):
+    """A request-path load (the batch worker) of a served model that is not resident: never a download, and a failed
+    load is not retried under the GPU lock for every request."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        from backend import genesis_whisper_server_local_asr_engine as engine
+
+        self.engine = engine
+        engine._LOAD_FAILED_AT.clear()
+        engine.LOCAL_ASR_LOAD_ERRORS.clear()
+        self.addCleanup(engine._LOAD_FAILED_AT.clear)
+        self.addCleanup(engine.LOCAL_ASR_LOAD_ERRORS.clear)
+        stderr = mock.patch("sys.stderr", io.StringIO())
+        stderr.start()
+        self.addCleanup(stderr.stop)
+
+    def test_a_missing_whisper_model_is_read_from_the_cache_only(self) -> None:
+        engine = self.engine
+        with mock.patch.object(engine, "WhisperProcessor") as processor_cls, mock.patch.object(
+            engine, "WhisperForConditionalGeneration"
+        ) as model_cls:
+            processor_cls.from_pretrained.side_effect = OSError("not in the cache")
+            with self.assertRaises(RuntimeError):
+                api.process_local_asr_batch([np.zeros(16000, dtype=np.float32)], (WHISPER_TURBO, "cpu", "cache", "auto", "fp16"))
+        self.assertIs(processor_cls.from_pretrained.call_args.kwargs.get("local_files_only"), True)
+        model_cls.from_pretrained.assert_not_called()
+        self.assertNotIn(WHISPER_TURBO, loaded_asr_models)
+
+    def test_a_missing_cohere_or_parakeet_model_is_never_downloaded(self) -> None:
+        engine = self.engine
+        with tempfile.TemporaryDirectory() as cache, mock.patch.object(
+            engine, "snapshot_download", side_effect=AssertionError("no download")
+        ):
+            with self.assertRaises(engine.ModelNotDownloadedError):
+                engine._resolve_cohere_pretrained_source(COHERE_V2_MODEL_ID, cache, None, allow_download=False)
+        calls = []
+
+        def offline_only(**kwargs):
+            calls.append(kwargs)
+            if not kwargs.get("local_files_only"):
+                raise AssertionError("no download")
+            raise FileNotFoundError("not in the cache")
+
+        with mock.patch.dict("sys.modules", {"onnx_asr": mock.Mock()}), mock.patch.object(
+            engine, "snapshot_download", side_effect=offline_only
+        ):
+            with self.assertRaises(engine.ModelNotDownloadedError):
+                engine._load_parakeet_model(PARAKEET_MODEL_ID, False, "cache", None, allow_download=False)
+        self.assertEqual(len(calls), 1)
+
+    def test_only_an_admin_load_may_download(self) -> None:
+        engine = self.engine
+        seen = []
+
+        def resolve(_model_id, _cache, _token, allow_download):
+            seen.append(allow_download)
+            raise engine.ModelNotDownloadedError("missing")
+
+        with mock.patch.object(engine, "_resolve_cohere_pretrained_source", side_effect=resolve), mock.patch.dict(
+            loaded_asr_models, {}, clear=True
+        ):
+            self.assertFalse(engine.load_local_asr_model(COHERE_V2_MODEL_ID, "cpu", "", "bf16"))
+            self.assertFalse(engine.load_local_asr_model(COHERE_V2_MODEL_ID, "cpu", "", "bf16", admin=True))
+        self.assertEqual(seen, [False, True])
+
+    def test_a_failed_request_load_is_not_retried_at_once_but_an_admin_load_is(self) -> None:
+        engine = self.engine
+        clock = [1000.0]
+        with mock.patch.object(
+            engine, "_prepare_model_loading_options", side_effect=RuntimeError("CUDA out of memory")
+        ) as prepare, mock.patch.object(engine.time, "monotonic", side_effect=lambda: clock[0]), mock.patch.dict(
+            loaded_asr_models, {}, clear=True
+        ):
+            self.assertFalse(engine.load_local_asr_model(WHISPER_TURBO, "cuda:1", "", "fp16"))
+            self.assertFalse(engine.load_local_asr_model(WHISPER_TURBO, "cuda:1", "", "fp16"))
+            self.assertEqual(prepare.call_count, 1)
+            self.assertIn("out of memory", engine.get_last_local_asr_load_error(WHISPER_TURBO))
+            # Other load values (the admin changed the entry) are a new attempt.
+            self.assertFalse(engine.load_local_asr_model(WHISPER_TURBO, "cuda:0", "", "fp16"))
+            self.assertEqual(prepare.call_count, 2)
+            # An admin always tries.
+            self.assertFalse(engine.load_local_asr_model(WHISPER_TURBO, "cuda:0", "", "fp16", admin=True))
+            self.assertEqual(prepare.call_count, 3)
+            # After the back-off a request tries again.
+            clock[0] += engine.LOAD_RETRY_BACKOFF_SECONDS + 1
+            self.assertFalse(engine.load_local_asr_model(WHISPER_TURBO, "cuda:0", "", "fp16"))
+            self.assertEqual(prepare.call_count, 4)
+
+
+class Bf16DeviceTests(unittest.TestCase):
+    """Amendment 10: no bf16 on a pre-Ampere card (RTX 2070 SUPER, compute capability 7.5): fp16 with a log."""
+
+    def setUp(self) -> None:
+        from backend import genesis_whisper_server_local_asr_engine as engine
+
+        self.engine = engine
+
+    def dtype(self, precision, device, capability):
+        engine = self.engine
+        stderr = io.StringIO()
+        with mock.patch.object(engine.torch.cuda, "get_device_capability", return_value=capability) as probe, \
+                mock.patch("sys.stderr", stderr):
+            result = engine._resolve_requested_torch_dtype(precision, True, device)
+        return result, probe, stderr.getvalue()
+
+    def test_bf16_on_turing_falls_back_to_fp16_with_a_log(self) -> None:
+        dtype, probe, log = self.dtype("bf16", "cuda:1", (7, 5))
+        self.assertEqual(dtype, self.engine.torch.float16)
+        self.assertIn("cuda:1", log)
+        # The card the model goes to is asked, not the current device.
+        self.assertEqual(str(probe.call_args.args[0]), "cuda:1")
+
+    def test_bf16_on_ampere_stays_bf16(self) -> None:
+        dtype, _probe, _log = self.dtype("bf16", "cuda:0", (8, 6))
+        self.assertEqual(dtype, self.engine.torch.bfloat16)
+
+    def test_fp8_needs_bf16_on_its_own_card(self) -> None:
+        with self.assertRaises(RuntimeError):
+            self.dtype("fp8", "cuda:1", (7, 5))
+
+    def test_device_options_say_which_card_has_bf16(self) -> None:
+        engine = self.engine
+        with mock.patch.object(engine.torch.cuda, "is_available", return_value=True), mock.patch.object(
+            engine.torch.cuda, "get_device_capability", side_effect=lambda device: (8, 6) if device.index == 0 else (7, 5)
+        ):
+            self.assertIs(engine.device_supports_bf16("cuda:0"), True)
+            self.assertIs(engine.device_supports_bf16("cuda:1"), False)
+            self.assertIsNone(engine.device_supports_bf16("cpu"))
+            self.assertIsNone(engine.device_supports_bf16("auto"))
+
+
+class WhisperBatchSizeTests(unittest.TestCase):
+    def test_whisper_runs_in_passes_of_its_own_batch_size(self) -> None:
+        from backend import genesis_whisper_server_local_asr_engine as engine
+        import torch
+
+        passes = []
+
+        class Processor:
+            def __call__(self, batch, **_kwargs):
+                return SimpleNamespace(input_features=torch.zeros(len(batch), 80, 3000))
+
+            def batch_decode(self, ids, **_kwargs):
+                return [" t "] * int(ids.shape[0])
+
+        class Model:
+            def generate(self, features, **kwargs):
+                passes.append((int(features.shape[0]), kwargs))
+                return torch.zeros(int(features.shape[0]), 2, dtype=torch.long)
+
+        audio = [np.zeros(1600, dtype=np.float32)] * 5
+        with mock.patch.object(engine, "_get_model_device_and_dtype", return_value=(torch.device("cpu"), torch.float32)):
+            texts = engine._transcribe_whisper_batch(Processor(), Model(), audio, "uk", batch_size=2)
+        self.assertEqual([size for size, _ in passes], [2, 2, 1])
+        self.assertEqual(passes[0][1], {"task": "transcribe", "language": "uk"})
+        self.assertEqual(texts, ["t"] * 5)
+
+    def test_the_batch_worker_hands_the_models_own_batch_size_to_the_engine(self) -> None:
+        settings = two_models()
+        settings["loaded_models"][1]["batch_max_segments"] = 4
+        with mock.patch.dict(current_settings, settings, clear=True), mock.patch.object(
+            api, "load_local_asr_model", return_value=True
+        ), mock.patch.object(api, "transcribe_local_asr_batch", return_value=["x"]) as transcribe:
+            api.process_local_asr_batch([np.zeros(16000, dtype=np.float32)] * 16, (WHISPER_TURBO, "cuda:1", "", "auto", "fp16"))
+        self.assertEqual(transcribe.call_args.kwargs["batch_size"], 4)
 
 
 class V2PublicTests(_PublicCase):
@@ -466,6 +634,66 @@ class AdminApplyTests(_AdminCase):
         )
         self.assertEqual(self.unloaded, [COHERE_V2_MODEL_ID])
         self.assertEqual(self.loaded, [WHISPER_TURBO])
+
+    def test_a_settings_change_of_a_value_the_default_overrides_takes_effect(self) -> None:
+        self.put([{"id": COHERE_V2_MODEL_ID, "local_model_precision": "fp16"}, {"id": WHISPER_TURBO}])
+        self.loaded.clear()
+        previous = self.saved()["local_model_precision"]
+        # Sent unchanged (the whole form is saved): the override stays.
+        response = self.client.put("/api/admin/settings", json={"local_model_precision": previous})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(self.saved()["loaded_models"][0], {"id": COHERE_V2_MODEL_ID, "local_model_precision": "fp16"})
+        self.assertEqual(self.loaded, [])
+        # Changed in the settings form: it is the default model's value now, the shadowing override goes.
+        new_value = "fp32" if previous != "fp32" else "bf16"
+        response = self.client.put("/api/admin/settings", json={"local_model_precision": new_value})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(self.saved()["loaded_models"][0], {"id": COHERE_V2_MODEL_ID})
+        self.assertEqual(self.loaded, [COHERE_V2_MODEL_ID])
+        self.assertEqual(admin.loaded_asr_models[COHERE_V2_MODEL_ID]["model_identifier"][3], new_value)
+
+    def test_a_served_apply_cannot_run_while_a_settings_save_applies(self) -> None:
+        self.put([{"id": COHERE_V2_MODEL_ID}, {"id": WHISPER_TURBO}])
+        inner = []
+        load = self.fake_load
+
+        def load_and_race(settings):
+            # Runs inside the settings PUT's apply: a second admin apply must be refused, not run alongside. (The same
+            # entries with both models resident: without the lock it would answer 200 at once, it needs no GPU.)
+            body = {"loaded_models": [{"id": COHERE_V2_MODEL_ID}, {"id": WHISPER_TURBO}]}
+            inner.append(self.client.put("/api/admin/models/served", json=body))
+            return load(settings)
+
+        with mock.patch.object(admin, "_load_model_for_settings", side_effect=load_and_race):
+            response = self.client.put("/api/admin/settings", json={"local_gpu_device": "cuda:1"})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertTrue(inner)
+        self.assertTrue(all(item.status_code == 409 for item in inner))
+        self.assertEqual([entry["id"] for entry in self.saved()["loaded_models"]], [COHERE_V2_MODEL_ID, WHISPER_TURBO])
+
+    def test_queued_jobs_of_a_removed_model_keep_their_language_only_where_the_default_can(self) -> None:
+        captured = {}
+        request = SimpleNamespace(
+            app=SimpleNamespace(
+                state=SimpleNamespace(
+                    whisper_batch_manager=SimpleNamespace(
+                        fail_over_model=lambda model_id, retarget: captured.update(model=model_id, retarget=retarget)
+                    )
+                )
+            )
+        )
+        self.put([{"id": COHERE_V2_MODEL_ID}, {"id": WHISPER_TURBO}])
+        failed = models.model_settings(admin._settings_snapshot(), WHISPER_TURBO)
+        admin._fail_over_queued_jobs(request, failed, removed=True)
+        self.assertEqual(captured["model"], WHISPER_TURBO)
+        retarget = captured["retarget"]
+        short = [np.zeros(16000, dtype=np.float32)]
+        key = retarget((WHISPER_TURBO, "cuda:1", "cache", "de", "fp16"), short)
+        self.assertEqual((key[0], key[3]), (COHERE_V2_MODEL_ID, "de"))
+        # uk on Cohere: an error like a direct request, not a transcript in the wrong language.
+        with self.assertRaises(admin.ModelFailoverError) as raised:
+            retarget((WHISPER_TURBO, "cuda:1", "cache", "uk", "fp16"), short)
+        self.assertIn("uk", str(raised.exception))
 
     def test_settings_put_with_unchanged_models_reloads_nothing(self) -> None:
         self.put([{"id": COHERE_V2_MODEL_ID}, {"id": WHISPER_TURBO}])

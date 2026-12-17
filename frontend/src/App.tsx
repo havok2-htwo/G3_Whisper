@@ -633,6 +633,10 @@ function ServedModelsEditor({
         const entry = draft.find((item) => item.id === model.id);
         const state = model.serving_state ? SERVING_STATE_LABEL[model.serving_state] : null;
         const isCohere = model.backend === "cohere_transcribe_v2";
+        const noBf16 = devices.find((option) => option.value === entry?.local_gpu_device)?.bf16 === false;
+        const precisionOptions = noBf16
+          ? precisions.filter((option) => option.value !== "bf16" || option.value === entry?.local_model_precision)
+          : precisions;
         return (
           <div className={`model-picker-row ${draftDefault === model.id && entry ? "active" : ""}`} key={model.id}>
             <div className="model-picker-name">
@@ -700,8 +704,9 @@ function ServedModelsEditor({
                       onChange={(event) => update(model.id, { local_model_precision: event.target.value || undefined })}
                     >
                       <option value="">Model default / profile</option>
-                      {precisions.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
+                      {precisionOptions.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
                     </select>
+                    {noBf16 && <span className="hint">This card has no bf16: a bf16 setting loads in fp16.</span>}
                   </label>
                 )}
                 <label>

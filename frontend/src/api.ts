@@ -3,6 +3,8 @@ import type { PerfSnapshot } from "./PerfPanel";
 export type AdminOption = {
   label: string;
   value: string;
+  // Devices only (cuda:N): whether the card runs bf16 (false on pre-Ampere cards such as the RTX 2070 SUPER).
+  bf16?: boolean;
 };
 
 export type ModelOption = AdminOption & {

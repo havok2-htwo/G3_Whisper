@@ -425,7 +425,9 @@ class AdminSettingsTests(unittest.TestCase):
 
         asyncio.run(scenario())
 
-    def test_concurrent_model_reloads_are_serialized_by_local_gpu_lock(self) -> None:
+    def test_a_second_save_while_one_applies_is_refused_and_never_loads_alongside(self) -> None:
+        # The save holds the model-selection lock while it applies: a second save would apply from an outdated
+        # snapshot next to it, so it is 409 and nothing loads in parallel.
         endpoint = self._endpoint("/api/admin/settings", "PUT")
         first_worker_started = threading.Event()
         release_first_worker = threading.Event()
@@ -476,11 +478,12 @@ class AdminSettingsTests(unittest.TestCase):
                 self.assertEqual(worker_calls, 1)
 
                 release_first_worker.set()
-                first_response, second_response = await asyncio.gather(first, second)
+                first_response, second_response = await asyncio.gather(first, second, return_exceptions=True)
                 self.assertTrue(first_response["model_loaded"])
-                self.assertTrue(second_response["model_loaded"])
+                self.assertIsInstance(second_response, admin.HTTPException)
+                self.assertEqual(second_response.status_code, 409)
 
-            self.assertEqual(worker_calls, 2)
+            self.assertEqual(worker_calls, 1)
             self.assertEqual(max_active_workers, 1)
 
         asyncio.run(scenario())

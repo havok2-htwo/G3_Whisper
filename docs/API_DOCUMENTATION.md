@@ -92,7 +92,7 @@ The request JSON accepts an optional top-level `language`. Accepted values are
 `ar`, `de`, `el`, `en`, `es`, `fr`, `it`, `ja`, `ko`, `nl`, `pl`, `pt`, `vi`, `zh`
 
 which are exactly the 14 languages Cohere Transcribe 2.0 has a language token
-for, plus `uk` for Whisper and Parakeet models. The language must be one the model
+for, plus `uk` for Whisper and Parakeet models (Parakeet: only `de en fr it es pt el nl pl uk`). The language must be one the model
 the request runs on can do (`models[].languages` of `GET /v2/capabilities`):
 `uk` on Cohere Transcribe 2.0 is `422 INVALID_REQUEST`, as before. On Whisper
 backends `auto` enables Whisper's own detection; Parakeet ignores the language.
@@ -1174,6 +1174,8 @@ Purpose:
 - `settings.model_profiles` holds the tuned values per model id (see `POST /api/admin/models/select`), read-only here
 - `settings.loaded_models` holds the served models with their overrides (see `PUT /api/admin/models/served`), read-only here: `PUT /api/admin/settings` ignores the key. `model_override_fields` lists the override keys, `loaded_model_identifiers` the identifier of every resident served model, `options.models[].served` marks the served models
 - `settings.unknown_model_fallback` (service-wide, default `false`): see `POST /v1/audio/transcriptions`
+- `options.devices[].bf16` (cuda devices only, when CUDA is available): whether that card runs bf16 (compute capability 8.0+)
+- `PUT`: a changed value of a key the default model's `loaded_models` entry overrides replaces that override (the form edits the default model); the save holds the model-selection lock, so a parallel selection or served-models apply is `409`
 
 Response shape:
 
@@ -1512,12 +1514,14 @@ Behavior:
 - `default_model` must be one of the entries; without it the current default stays if it is still served, else the first entry. A new default is a model selection: its tuned values move to the top level, the old default's go to its profile
 - unloads removed models (their queued jobs move to the default model), loads added ones, reloads entries whose load values (device, precision, cache path, own CUDA-graph switch) changed and retries served models that are not resident. Only those models: the others keep serving
 - a model that fails to load stays served and is reported in `load_errors` and as `serving_state: "failed"`
+- `batch_max_segments` of an entry caps that model's forward pass; `local_model_precision` `bf16` on a card below compute capability 8.0 (RTX 2070 SUPER) loads in `fp16` with a log line (`options.devices[].bf16` of `GET /api/admin/settings` says which card can)
+- request paths never download a model; a failed request-path load is retried after 60 s at the earliest (admin loads always try)
 
 Status codes:
 
 - `200`: the shape of `PUT /api/admin/settings` plus `load_errors` (`{model id: error}`)
 - `400`: empty list, unknown model id, a model listed twice, unknown per-model keys, or a `default_model` that is not in the list
-- `409`: an added model is not downloaded, or a model selection is running
+- `409`: an added model is not downloaded, or a model selection or a settings save is running
 
 ### `POST /api/admin/models/download`
 

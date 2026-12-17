@@ -583,9 +583,11 @@ class EngineGraphInstallTests(unittest.TestCase):
         self.assertNotIn(COHERE_V2_MODEL_ID, loaded_asr_models)
 
     def test_unloading_one_model_leaves_the_other_and_its_graphs_alone(self) -> None:
-        # Two resident models: unloading one must neither release the other's graphs nor reset torch.compile.
+        # Two resident models: unloading the compiled Whisper frees its torch.compile cache (dynamo.reset) but leaves
+        # Cohere's own CUDA graphs alone; Cohere is not compiled, so the reset does not touch it.
         cohere_graphs = SimpleNamespace(stats={"graphs": 3})
-        whisper = {"model": object(), "processor": object(), "model_backend": "whisper", "cohere_graphs": None}
+        whisper = {"model": object(), "processor": object(), "model_backend": "whisper", "cohere_graphs": None,
+                   "compiled": True}
         loaded_asr_models[COHERE_V2_MODEL_ID] = {"model": object(), "processor": object(), "cohere_graphs": cohere_graphs}
         loaded_asr_models["openai/whisper-large-v3-turbo"] = whisper
         dynamo = mock.Mock()
@@ -594,13 +596,31 @@ class EngineGraphInstallTests(unittest.TestCase):
         ), mock.patch.object(engine, "DYNAMO_AVAILABLE", True), mock.patch.object(engine, "dynamo", dynamo, create=True):
             self.assertTrue(engine.unload_local_asr_model("openai/whisper-large-v3-turbo"))
             uninstall.assert_not_called()
-            dynamo.reset.assert_not_called()
+            dynamo.reset.assert_called_once()
             self.assertIs(loaded_asr_models[COHERE_V2_MODEL_ID]["cohere_graphs"], cohere_graphs)
-            # The last resident model goes: now torch.compile's global cache may be reset.
+            # The last resident model goes: the cache is reset as before.
             self.assertTrue(engine.unload_local_asr_model(COHERE_V2_MODEL_ID))
             uninstall.assert_called_once_with(cohere_graphs)
-            dynamo.reset.assert_called_once()
+            self.assertEqual(dynamo.reset.call_count, 2)
         self.assertEqual(loaded_asr_models, {})
+
+    def test_unloading_an_uncompiled_model_keeps_a_compiled_one(self) -> None:
+        loaded_asr_models[COHERE_V2_MODEL_ID] = {"model": object(), "processor": object(), "cohere_graphs": None}
+        loaded_asr_models["openai/whisper-large-v3-turbo"] = {"model": object(), "compiled": True}
+        loaded_asr_models["openai/whisper-large-v3"] = {"model": object(), "compiled": True}
+        dynamo = mock.Mock()
+        with mock.patch.object(engine.torch.cuda, "is_available", return_value=False), mock.patch.object(
+            engine, "DYNAMO_AVAILABLE", True
+        ), mock.patch.object(engine, "dynamo", dynamo, create=True), contextlib.redirect_stderr(io.StringIO()):
+            # Cohere is not compiled and others stay: no reset.
+            self.assertTrue(engine.unload_local_asr_model(COHERE_V2_MODEL_ID))
+            dynamo.reset.assert_not_called()
+            # A compiled model while another compiled one stays: a reset would drop that one's graphs too.
+            self.assertTrue(engine.unload_local_asr_model("openai/whisper-large-v3"))
+            dynamo.reset.assert_not_called()
+            # The last compiled model goes: its cache is freed.
+            self.assertTrue(engine.unload_local_asr_model("openai/whisper-large-v3-turbo"))
+            dynamo.reset.assert_called_once()
 
 
 class LegacyModelLoadTests(unittest.TestCase):

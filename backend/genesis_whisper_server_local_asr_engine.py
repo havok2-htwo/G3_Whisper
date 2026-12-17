@@ -3,6 +3,7 @@ import glob
 import importlib.util
 import os
 import sys
+import time
 import traceback
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -51,6 +52,12 @@ PARAKEET_SAMPLE_RATE = 16000
 LAST_LOCAL_ASR_LOAD_ERROR: Optional[str] = None
 # The last load error per model id (admin model page: why a served model is not ready).
 LOCAL_ASR_LOAD_ERRORS: Dict[str, str] = {}
+# A request-path load that failed is not retried for this long (same model, same load values): every retry would hold
+# the global GPU lock and stall the other served models. Admin loads always try.
+LOAD_RETRY_BACKOFF_SECONDS = 60.0
+_LOAD_FAILED_AT: Dict[str, Tuple[Tuple[Any, ...], float]] = {}
+# bf16 (and fp8's bf16 compute) needs compute capability 8.0 (Ampere) or newer.
+BF16_MIN_COMPUTE_CAPABILITY = (8, 0)
 
 
 def _normalize_model_precision(model_precision: str) -> str:
@@ -270,14 +277,21 @@ def _format_model_load_error(model_id: str, exc: Exception, token_present: bool)
     )
 
 
+class ModelNotDownloadedError(RuntimeError):
+    """A load that may not download (a request path) found the model missing from the cache."""
+
+
 def _resolve_cohere_pretrained_source(
     model_id: str,
     cache_path: str,
     huggingface_token: Optional[str],
+    allow_download: bool = True,
 ) -> Tuple[str, Dict[str, Any]]:
     cached_snapshot_path = _resolve_cached_snapshot_path(model_id, cache_path)
     if cached_snapshot_path:
         return cached_snapshot_path, {"local_files_only": True}
+    if not allow_download:
+        raise ModelNotDownloadedError(f"Model '{model_id}' is not downloaded; only an admin can download it.")
 
     print(
         f"[INFO] Cohere-Snapshot fuer '{model_id}' ist lokal unvollstaendig. Starte vollstaendigen Hugging-Face-Download...",
@@ -294,7 +308,29 @@ def _resolve_cohere_pretrained_source(
     return snapshot_path, {"local_files_only": True}
 
 
-def _resolve_requested_torch_dtype(model_precision: str, use_gpu: bool) -> torch.dtype:
+def _device_supports_bf16(target_device: Optional[str]) -> bool:
+    """bf16 on the card the model goes to (not the current device): compute capability 8.0+ (Ampere or newer).
+
+    torch.cuda.is_bf16_supported() checks the current device only and counts emulation, so a Turing card (RTX 2070
+    SUPER) would pass it.
+    """
+    try:
+        device = torch.device(target_device) if target_device and str(target_device).startswith("cuda") else None
+        return tuple(torch.cuda.get_device_capability(device)) >= BF16_MIN_COMPUTE_CAPABILITY
+    except Exception:
+        return bool(torch.cuda.is_bf16_supported())
+
+
+def device_supports_bf16(device: str) -> Optional[bool]:
+    """Whether the CUDA card ``device`` (cuda:N) can run bf16; None for cpu/auto or without CUDA (admin options)."""
+    if not str(device or "").startswith("cuda") or not torch.cuda.is_available():
+        return None
+    return _device_supports_bf16(device)
+
+
+def _resolve_requested_torch_dtype(
+    model_precision: str, use_gpu: bool, target_device: Optional[str] = None
+) -> torch.dtype:
     normalized_precision = _normalize_model_precision(model_precision)
 
     if normalized_precision == "fp32":
@@ -304,8 +340,8 @@ def _resolve_requested_torch_dtype(model_precision: str, use_gpu: bool) -> torch
     if normalized_precision == "fp8":
         if not use_gpu:
             raise RuntimeError("fp8 benoetigt ein CUDA-GPU-Geraet.")
-        if not torch.cuda.is_bf16_supported():
-            raise RuntimeError("fp8 nutzt bf16-Compute, das diese GPU nicht unterstuetzt.")
+        if not _device_supports_bf16(target_device):
+            raise RuntimeError(f"fp8 nutzt bf16-Compute, das die GPU '{target_device}' nicht unterstuetzt.")
         print("[INFO] Precision: fp8 (experimentell, Compute bf16) angefordert.", file=sys.stderr)
         return torch.bfloat16
 
@@ -323,8 +359,13 @@ def _resolve_requested_torch_dtype(model_precision: str, use_gpu: bool) -> torch
         return torch.float32
 
     if normalized_precision == "bf16":
-        if not torch.cuda.is_bf16_supported():
-            raise RuntimeError("bf16 wurde angefordert, wird von der aktuellen CUDA-GPU aber nicht unterstuetzt.")
+        if not _device_supports_bf16(target_device):
+            # A pre-Ampere card (e.g. RTX 2070 SUPER as second card): fp16 instead of a failed or emulated load.
+            print(
+                f"[WARNUNG] bf16 angefordert, die GPU '{target_device}' kann kein bf16 (vor Ampere) -> float16.",
+                file=sys.stderr,
+            )
+            return torch.float16
         print("[INFO] Precision: bfloat16 wird fuer GPU verwendet.", file=sys.stderr)
         return torch.bfloat16
 
@@ -344,7 +385,7 @@ def _prepare_model_loading_options(device_selection: str, model_precision: str) 
         use_gpu = True
         target_device = device_selection
 
-    torch_dtype = _resolve_requested_torch_dtype(model_precision, use_gpu)
+    torch_dtype = _resolve_requested_torch_dtype(model_precision, use_gpu, target_device)
 
     if use_gpu:
         try:
@@ -421,9 +462,10 @@ def _install_cohere_v2_graphs(model, processor, enabled: Optional[bool] = None) 
 def _unload_slot(model_id: str) -> bool:
     """Unload one resident model and release only its memory (caller holds model_load_lock).
 
-    Its own CUDA graphs go first, then the CUDA cache is emptied (only unused blocks are freed, the weights and
-    graph pools of other resident models stay). torch.compile's cache is global: it is reset only when no other
-    model stays resident, so a second (compiled) model keeps its graphs.
+    Its own CUDA graphs go first. A torch.compile'd model (Whisper) keeps its compiled graphs and their CUDA-graph
+    pool in torch.compile's global cache, so that cache is reset when the unloaded model was compiled and no other
+    resident model is (Cohere's own CUDA graphs are not part of it), and, as before, when no model stays. Only then is the CUDA cache emptied (only unused
+    blocks are freed; the weights and graph pools of other resident models stay).
     """
 
     slot = loaded_asr_models.pop(model_id, None)
@@ -431,6 +473,7 @@ def _unload_slot(model_id: str) -> bool:
         return False
     _release_cohere_v2_graphs(slot)
     had_model = slot.get("model") is not None
+    was_compiled = bool(slot.get("compiled"))
     slot.clear()
     if not had_model:
         return False
@@ -438,16 +481,25 @@ def _unload_slot(model_id: str) -> bool:
     print(f"[INFO] Entlade lokales Modell '{model_id}' und bereinige seinen Speicher...", file=sys.stderr)
     gc.collect()
 
+    other_compiled = [other for other, other_slot in loaded_asr_models.items() if other_slot.get("compiled")]
+    if DYNAMO_AVAILABLE and (was_compiled or not loaded_asr_models):
+        if other_compiled:
+            # A reset would also drop the compiled graphs of that model; its memory is freed when it unloads.
+            print(
+                f"[WARNUNG] torch.compile-Cache bleibt, weil '{other_compiled[0]}' ebenfalls kompiliert geladen ist.",
+                file=sys.stderr,
+            )
+        else:
+            try:
+                dynamo.reset()
+                gc.collect()
+                print("[INFO] torch.compile Cache erfolgreich zurueckgesetzt.", file=sys.stderr)
+            except Exception as exc:
+                print(f"[WARNUNG] Konnte torch.compile Cache nicht zuruecksetzen: {exc}", file=sys.stderr)
+
     if torch.cuda.is_available():
         torch.cuda.synchronize()
         torch.cuda.empty_cache()
-
-    if DYNAMO_AVAILABLE and not loaded_asr_models:
-        try:
-            dynamo.reset()
-            print("[INFO] torch.compile Cache erfolgreich zurueckgesetzt.", file=sys.stderr)
-        except Exception as exc:
-            print(f"[WARNUNG] Konnte torch.compile Cache nicht zuruecksetzen: {exc}", file=sys.stderr)
     return True
 
 
@@ -459,13 +511,17 @@ def unload_local_asr_model(model_id: str) -> bool:
         return _unload_slot(migrate_legacy_model_id(model_id))
 
 
-def _store_local_model_components(model_id, model, processor, model_identifier, model_backend, cohere_graphs=None):
+def _store_local_model_components(
+    model_id, model, processor, model_identifier, model_backend, cohere_graphs=None, compiled=False
+):
     loaded_asr_models[model_id] = {
         "model": model,
         "processor": processor,
         "model_identifier": model_identifier,
         "model_backend": model_backend,
         "cohere_graphs": cohere_graphs,
+        # torch.compile'd: its graphs live in torch.compile's global cache (see _unload_slot).
+        "compiled": compiled,
     }
 
 
@@ -545,12 +601,17 @@ def load_local_asr_model(
     *,
     cohere_cuda_graphs: Optional[bool] = None,
     admin: bool = False,
+    allow_download: Optional[bool] = None,
 ) -> bool:
     """Load model_id into its own slot (other resident models stay); a no-op when it is resident as asked.
 
     Only a model in loaded_models is ever loaded, unless ``admin`` (an admin action that is about to serve it).
     Public requests reach this only through the batch worker, for a model they were routed to; this check is the
     last line of defence should any path ever pass another id. Raises ModelNotConfiguredError then.
+
+    ``allow_download`` (default: ``admin``): a missing model may be fetched from Hugging Face. A request path never
+    downloads; it fails at once instead. A request-path load that failed is not retried with the same values for
+    LOAD_RETRY_BACKOFF_SECONDS (it would hold the GPU lock each time); it returns False with the stored error.
     """
     global LAST_LOCAL_ASR_LOAD_ERROR
 
@@ -569,6 +630,9 @@ def load_local_asr_model(
         print(f"[FEHLER] {message}", file=sys.stderr)
         raise ModelNotConfiguredError(message)
 
+    if allow_download is None:
+        allow_download = admin
+
     with model_load_lock:
         normalized_precision = _normalize_model_precision(model_precision)
         target_identifier = (model_id, device_selection, cache_path, normalized_precision)
@@ -583,7 +647,23 @@ def load_local_asr_model(
             )
             LAST_LOCAL_ASR_LOAD_ERROR = None
             LOCAL_ASR_LOAD_ERRORS.pop(model_id, None)
+            _LOAD_FAILED_AT.pop(model_id, None)
             return True
+
+        failed = _LOAD_FAILED_AT.get(model_id)
+        if (
+            not admin
+            and failed is not None
+            and failed[0] == target_identifier
+            and time.monotonic() - failed[1] < LOAD_RETRY_BACKOFF_SECONDS
+            and model_id in LOCAL_ASR_LOAD_ERRORS
+        ):
+            print(
+                f"[INFO] Modell '{model_id}' ist kuerzlich beim Laden gescheitert, kein erneuter Versuch "
+                f"(<{LOAD_RETRY_BACKOFF_SECONDS:.0f} s): {LOCAL_ASR_LOAD_ERRORS[model_id]}",
+                file=sys.stderr,
+            )
+            return False
 
         # Only this model's own slot is replaced; other resident models keep serving.
         _unload_slot(model_id)
@@ -598,15 +678,17 @@ def load_local_asr_model(
             resolved_cache_path = resolve_local_model_cache_path(cache_path)
             huggingface_token = _resolve_huggingface_token()
             uses_bnb_quantization = _uses_bitsandbytes_quantization(normalized_precision)
+            compiled = False
 
             if resolved_cache_path:
                 os.makedirs(resolved_cache_path, exist_ok=True)
             if uses_parakeet_backend(model_id):
                 # ONNX weights run in onnxruntime: precision and bitsandbytes settings do not apply.
-                model = _load_parakeet_model(model_id, use_gpu, resolved_cache_path, huggingface_token)
+                model = _load_parakeet_model(model_id, use_gpu, resolved_cache_path, huggingface_token, allow_download)
                 _store_local_model_components(model_id, model, None, target_identifier, model_backend)
                 LAST_LOCAL_ASR_LOAD_ERROR = None
                 LOCAL_ASR_LOAD_ERRORS.pop(model_id, None)
+                _LOAD_FAILED_AT.pop(model_id, None)
                 print(
                     f"[INFO] Modell '{model_id}' erfolgreich geladen (onnx-asr, {'CUDA' if use_gpu else 'CPU'}).",
                     file=sys.stderr,
@@ -617,9 +699,13 @@ def load_local_asr_model(
                     model_id,
                     resolved_cache_path,
                     huggingface_token,
+                    allow_download,
                 )
             else:
                 pretrained_source, pretrained_args = _resolve_local_pretrained_source(model_id, resolved_cache_path)
+                if not allow_download:
+                    # Resolve from the cache only: a missing model fails here instead of downloading.
+                    pretrained_args = {**pretrained_args, "local_files_only": True}
             pretrained_args = _with_huggingface_token(pretrained_args, huggingface_token)
 
             if uses_cohere_v2_backend(model_id):
@@ -654,7 +740,9 @@ def load_local_asr_model(
                 if target_device != "cpu" and not uses_bnb_quantization:
                     model.to(target_device)
                 if not uses_bnb_quantization:
+                    uncompiled_model = model
                     model = _maybe_compile_whisper_model(model, use_gpu)
+                    compiled = model is not uncompiled_model
 
             model.eval()
             if uses_cohere_v2_backend(model_id) and target_device != "cpu" and not uses_bnb_quantization:
@@ -671,9 +759,12 @@ def load_local_asr_model(
                 if not uses_bnb_quantization:
                     cohere_graphs = _install_cohere_v2_graphs(model, processor, cohere_cuda_graphs)
 
-            _store_local_model_components(model_id, model, processor, target_identifier, model_backend, cohere_graphs)
+            _store_local_model_components(
+                model_id, model, processor, target_identifier, model_backend, cohere_graphs, compiled
+            )
             LAST_LOCAL_ASR_LOAD_ERROR = None
             LOCAL_ASR_LOAD_ERRORS.pop(model_id, None)
+            _LOAD_FAILED_AT.pop(model_id, None)
             model_device, _ = _get_model_device_and_dtype(model)
             print(f"[INFO] Modell '{model_id}' erfolgreich auf '{str(model_device)}' geladen.", file=sys.stderr)
             return True
@@ -681,6 +772,7 @@ def load_local_asr_model(
             formatted_error = _format_model_load_error(model_id, exc, token_present=bool(huggingface_token))
             LAST_LOCAL_ASR_LOAD_ERROR = f"{type(exc).__name__}: {formatted_error}"
             LOCAL_ASR_LOAD_ERRORS[model_id] = LAST_LOCAL_ASR_LOAD_ERROR
+            _LOAD_FAILED_AT[model_id] = (target_identifier, time.monotonic())
             if _is_authentication_error(exc):
                 # Expected, actionable misconfiguration: log a concise hint and
                 # skip the full traceback so it does not flood the console.
@@ -715,7 +807,9 @@ def _register_parakeet_cuda_libraries() -> None:
             os.environ["PATH"] = bin_dir + os.pathsep + os.environ.get("PATH", "")
 
 
-def _load_parakeet_model(model_id: str, use_gpu: bool, cache_path: str, huggingface_token: Optional[str]):
+def _load_parakeet_model(
+    model_id: str, use_gpu: bool, cache_path: str, huggingface_token: Optional[str], allow_download: bool = True
+):
     """Load the Parakeet ONNX export through onnx-asr from the snapshot in the configured cache."""
     # Imported lazily: only installations that select Parakeet need onnx-asr and onnxruntime-gpu.
     import onnx_asr
@@ -730,6 +824,8 @@ def _load_parakeet_model(model_id: str, use_gpu: bool, cache_path: str, huggingf
             local_files_only=True,
         )
     except Exception:
+        if not allow_download:
+            raise ModelNotDownloadedError(f"Model '{model_id}' is not downloaded; only an admin can download it.")
         snapshot_path = snapshot_download(repo_id=model_id, cache_dir=cache_path or None, token=huggingface_token)
 
     # kSameAsRequested: without it, one large batch grows onnxruntime's GPU memory arena so that later
@@ -774,18 +870,24 @@ def _normalize_audio_batch(audio_batch: List[np.ndarray]) -> List[np.ndarray]:
     return [np.asarray(audio_data, dtype=np.float32).flatten() for audio_data in audio_batch]
 
 
-def _transcribe_whisper_batch(processor, model, audio_batch: List[np.ndarray], language: str) -> List[str]:
+def _transcribe_whisper_batch(
+    processor, model, audio_batch: List[np.ndarray], language: str, batch_size: Optional[int] = None
+) -> List[str]:
+    """Whisper in forward passes of at most ``batch_size`` items (the model's batch_max_segments): a model on a small
+    card (8 GB) never gets more items in one pass than its own setting, whatever batch it was handed."""
     model_device, model_dtype = _get_model_device_and_dtype(model)
-    input_features = _build_whisper_input_features(processor, audio_batch, model_device, model_dtype)
-
     generate_kwargs = {"task": "transcribe"}
     if language and language != "auto":
         generate_kwargs["language"] = language
 
-    with torch.inference_mode():
-        predicted_ids = model.generate(input_features, **generate_kwargs)
-
-    transcriptions = processor.batch_decode(predicted_ids, skip_special_tokens=True)
+    step = max(1, int(batch_size)) if batch_size else max(1, len(audio_batch))
+    transcriptions: List[str] = []
+    for start_index in range(0, len(audio_batch), step):
+        sub_batch = audio_batch[start_index:start_index + step]
+        input_features = _build_whisper_input_features(processor, sub_batch, model_device, model_dtype)
+        with torch.inference_mode():
+            predicted_ids = model.generate(input_features, **generate_kwargs)
+        transcriptions.extend(processor.batch_decode(predicted_ids, skip_special_tokens=True))
     return [transcription.strip() for transcription in transcriptions]
 
 
@@ -915,4 +1017,4 @@ def transcribe_local_asr_batch(
         return _transcribe_cohere_v2_batch(
             processor, model, audio_batch, language=language, batch_size=batch_size, graphs=components.get("cohere_graphs")
         )
-    return _transcribe_whisper_batch(processor, model, audio_batch, language=language)
+    return _transcribe_whisper_batch(processor, model, audio_batch, language=language, batch_size=batch_size)

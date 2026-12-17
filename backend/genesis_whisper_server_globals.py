@@ -113,14 +113,16 @@ SUPPORTED_LANGUAGE_VALUES = set(SUPPORTED_LANGUAGE_OPTIONS.values())
 # chooses among these, so a detected language is always one the ASR model can be prompted with. Spelled out: the
 # option list also has languages Cohere cannot do (uk).
 COHERE_LANGUAGE_CODES = ("de", "en", "fr", "it", "es", "pt", "el", "nl", "pl", "ar", "vi", "zh", "ja", "ko")
-# The explicit languages each backend serves (request routing and /v2/capabilities language.options). Whisper
-# knows all of them; Parakeet ignores the language and keeps accepting every option, as before several models could
-# be loaded.
+# The explicit languages each backend serves (request validation, /v2/capabilities models[].languages, which
+# clients use to pick a model by language, so each list is the model's real one). Whisper knows all of them.
+# Parakeet TDT 0.6b v3 transcribes 25 European languages (it detects the language itself and ignores the request's):
+# of the options these, without ar, vi, zh, ja, ko.
 _ALL_EXPLICIT_LANGUAGES = tuple(value for value in SUPPORTED_LANGUAGE_OPTIONS.values() if value != "auto")
+PARAKEET_LANGUAGE_CODES = ("de", "en", "fr", "it", "es", "pt", "el", "nl", "pl", "uk")
 MODEL_BACKEND_LANGUAGES: Dict[str, Tuple[str, ...]] = {
     "cohere_transcribe_v2": COHERE_LANGUAGE_CODES,
     "whisper": _ALL_EXPLICIT_LANGUAGES,
-    "parakeet": _ALL_EXPLICIT_LANGUAGES,
+    "parakeet": PARAKEET_LANGUAGE_CODES,
 }
 
 SUPPORTED_MODEL_PRECISION_OPTIONS: Dict[str, str] = {

@@ -75,8 +75,15 @@ def _warmup_one_model(model_id: str, settings: dict, audio, audio_label: str) ->
             file=sys.stderr,
         )
         with shared_gpu_lease():
+            # The server's own start of an admin-configured model may fetch it once, as before several models could
+            # be served (a fresh install); request paths never download (load_local_asr_model).
             if not load_local_asr_model(
-                model_id, device, cache, precision, cohere_cuda_graphs=settings.get("cohere_cuda_graphs")
+                model_id,
+                device,
+                cache,
+                precision,
+                cohere_cuda_graphs=settings.get("cohere_cuda_graphs"),
+                allow_download=True,
             ):
                 print(f"[WARMUP] Modell-Load '{model_id}' fehlgeschlagen -> Warmup uebersprungen.", file=sys.stderr)
                 return

@@ -909,13 +909,30 @@ configure. The setting `loaded_models` is the ordered list of served models, `lo
 - **Admin apply:** `PUT /api/admin/models/served` (admin UI: Models tab, "Served models") loads added models, unloads removed
   ones (queued jobs of a removed model move to the default model) and reloads only entries whose load values (device,
   precision, cache path, own CUDA-graph switch) changed. An unload releases only that model's memory and CUDA graphs;
-  `torch.compile`'s global cache is reset only when no model stays resident.
+  `torch.compile`'s global cache (the compiled Whisper graphs and their CUDA-graph pool) is reset when the unloaded model
+  was compiled and no other compiled model stays, and when no model stays at all. `PUT /api/admin/settings`, model
+  selection and `PUT /api/admin/models/served` never apply at the same time (a second one is `409`).
+- **Settings form = the default model:** a value the form changes replaces the default entry's own override of that key
+  (otherwise the override would keep winning); values sent unchanged leave the override alone.
+- **Batch size per model:** `batch_max_segments` of an entry is the most items in one forward pass of that model (Whisper
+  and Cohere split a larger planned batch), so a model on an 8 GB card never gets more at once. The batch planner itself
+  still groups by the global value.
+- **bf16 per card:** bf16 needs compute capability 8.0 (Ampere or newer) on the card the model goes to. On an older card
+  (RTX 2070 SUPER) a `bf16` setting loads in `fp16` with a warning in the log (`fp8` fails there); the admin editor marks
+  such a device (`options.devices[].bf16: false`) and does not offer `bf16` for it.
 - **Requests:** `/v1/audio/transcriptions` `model` and `/v2/audio/process` `request.model` pick a served model; without one
   the default model runs, whatever language the request names (there is no routing by language). A language the chosen
-  model cannot transcribe is `422` as before (Cohere Transcribe has no `uk`; Whisper and Parakeet accept every option).
+  model cannot transcribe is `422` as before. The per-model lists (`/v2/capabilities` `models[].languages`, which clients
+  use to pick a model by language) are real: Cohere Transcribe 2.0 its 14 languages (no `uk`), Whisper every option
+  incl. `uk`, Parakeet TDT v3 `de en fr it es pt el nl pl uk` (no `ar vi zh ja ko`).
   A model that is not served: v1 `404` `model_not_loaded`, v2 `422` `MODEL_NOT_LOADED`, both with `loaded_models`.
-  A served model that is not resident (failed load, still loading) may be (re)loaded by the batch worker, as before; the
-  lowest load function refuses every id that is not in `loaded_models` unless an admin action asks for it.
+  A served model that is not resident (failed load, still loading) may be (re)loaded by the batch worker from the local
+  cache, never downloaded (only an admin action or the server's own start downloads). A failed request-path load is
+  not retried with the same values for 60 s (`LOAD_RETRY_BACKOFF_SECONDS`), so requests do not hold the GPU lock for a
+  load that keeps failing; admin loads always try. The lowest load function refuses every id that is not in
+  `loaded_models` unless an admin action asks for it.
+- Queued jobs of a removed model move to the default model; one whose request language the default cannot do (`uk` on
+  Cohere) fails like a direct request instead of running in the wrong language.
 - The admin benchmark and the Playground offer only served models.
 - One GPU lock serialises all models; two models give choice, not parallelism. VRAM of a second model has to be measured
   on the target card before enabling it.
@@ -948,8 +965,8 @@ only makes it the default.
   never land on the new one. Callers that omit the field are not checked.
 - `POST /api/admin/models/delete` refuses the active model with `409`, and any model while a
   selection runs.
-- Language validation follows the model a request runs on: Cohere Transcribe 2.0 takes its 14 languages, Whisper and
-  Parakeet every option (incl. `uk`); Parakeet ignores the language.
+- Language validation follows the model a request runs on: Cohere Transcribe 2.0 takes its 14 languages, Whisper every
+  option (incl. `uk`), Parakeet its European ones (`de en fr it es pt el nl pl uk`); Parakeet ignores the language.
 
 Settings presets: the admin settings panel offers the built-in GPU tiers `32GB VRAM`
 (RTX 5090) and `24GB VRAM` (RTX 4090 or RTX 3090), both with every G3 service on one card, and

@@ -1574,8 +1574,11 @@ class ClientDiscoveryTests(unittest.TestCase):
         self.use_settings(local_model=PARAKEET_MODEL_ID)
         language = self.capabilities()["language"]
         self.assertFalse(language["applied"])
-        self.assertEqual(set(language["options"]), v2.SUPPORTED_LANGUAGE_VALUES)
-        self.assertIn("uk", language["options"])
+        # Parakeet TDT v3's real languages (25 European ones): uk yes, ar/vi/zh/ja/ko no.
+        self.assertEqual(language["options"], ["auto", "de", "en", "fr", "it", "es", "pt", "el", "nl", "pl", "uk"])
+        # Whisper: every option, uk included.
+        self.use_settings(local_model=WHISPER_TURBO)
+        self.assertEqual(set(self.capabilities()["language"]["options"]), v2.SUPPORTED_LANGUAGE_VALUES)
 
     def test_whisper_auto_stays_auto_and_loaded_is_truthful(self) -> None:
         self.use_settings(local_model=WHISPER_TURBO)

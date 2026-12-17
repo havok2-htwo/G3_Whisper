@@ -77,7 +77,7 @@ class StartupWarmupTests(unittest.TestCase):
             server._warmup_local_asr()
 
         load.assert_called_once_with(
-            "CohereLabs/cohere-transcribe-2.0", "cpu", "", "bf16", cohere_cuda_graphs=True
+            "CohereLabs/cohere-transcribe-2.0", "cpu", "", "bf16", cohere_cuda_graphs=True, allow_download=True
         )
         transcribe.assert_called_once()
         audio = transcribe.call_args.args[0]
