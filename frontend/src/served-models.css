@@ -1,0 +1,144 @@
+/* G3 shared Models page styles (STANDARD.md schema 2, section 4.6/4.7). Copy verbatim to frontend/src/served-models.css
+   in G3_EMBED, G3_RERANK, G3_WHISPER and G3_OmniVoice next to ServedModelsPanel.tsx. Do not edit per repo.
+   Tokens from g3-base.css only (no raw colours, radii or font stacks). Import order in the entry file:
+   g3-base.css, perf.css, served-models.css, then the repo's app.css. */
+
+/* ---------- table ---------- */
+.sm-table td { vertical-align: middle; }
+.sm-table th.sm-c-check, .sm-table td.sm-c-check { width: 64px; text-align: center; }
+.sm-check {
+  display: inline-flex; align-items: center; justify-content: center;
+  min-width: var(--control-h); min-height: var(--control-h); margin: 0;
+  cursor: pointer;
+}
+.sm-check:has(input:disabled) { cursor: not-allowed; }
+
+.sm-model { display: grid; gap: 2px; min-width: 0; }
+.sm-model-label { color: var(--text-strong); font-weight: var(--fw-bold); }
+.sm-model .mono { font-size: var(--fs-xs); overflow-wrap: anywhere; }
+.sm-model .hint { overflow-wrap: anywhere; }
+
+.sm-cell-stack { display: grid; gap: var(--sp-1); justify-items: start; }
+td.num .sm-cell-stack { justify-items: end; }
+.sm-cell-stack .field-error { max-width: 280px; overflow-wrap: anywhere; }
+.sm-c-size, .sm-c-vram, .sm-c-device, .sm-c-precision { white-space: nowrap; }
+
+/* progress bar: base .bar with a .seg-service span */
+.sm-bar { width: 120px; height: 8px; }
+
+/* ---------- row states ---------- */
+.sm-row-default > td:first-child { box-shadow: inset 3px 0 0 var(--accent); }
+.sm-row-off .sm-model-label { color: var(--text-dim); }
+.sm-table tbody tr.sm-row-pending { background: var(--accent-soft); }
+
+/* ---------- overrides editor row ---------- */
+.sm-table tbody tr.sm-editor-row { background: var(--surface-sunken); }
+.sm-editor-row > td { padding: var(--sp-4); border-top: 1px solid var(--line); }
+.sm-editor { display: grid; gap: var(--sp-4); min-width: 0; }
+.sm-editor-head { display: flex; flex-wrap: wrap; gap: var(--sp-3); align-items: flex-start; justify-content: space-between; }
+.sm-editor-titles { display: grid; gap: var(--sp-1); min-width: 0; }
+.sm-field-group { display: grid; gap: var(--sp-2); min-width: 0; }
+.sm-field-grid { display: grid; gap: var(--sp-3) var(--sp-4); grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); }
+.sm-field { min-width: 0; align-content: start; }
+.sm-field-label { display: inline-flex; align-items: center; gap: 6px; }
+.sm-field-label.field-dirty::after {
+  content: ""; width: 7px; height: 7px; border-radius: var(--r-pill); background: var(--accent);
+}
+.sm-field-warn { color: var(--warn); }
+
+/* ---------- apply bar ---------- */
+.sm-applybar {
+  display: flex; flex-wrap: wrap; gap: var(--sp-3); align-items: center; justify-content: space-between;
+  padding: var(--sp-3) var(--sp-4); border-radius: var(--r-card);
+  background: var(--surface); border: 1px solid var(--line);
+}
+.sm-applybar.is-dirty {
+  position: sticky; bottom: var(--sp-3); z-index: 4;
+  background: var(--panel); border-color: var(--panel-border);
+  box-shadow: var(--shadow-pop); backdrop-filter: var(--blur);
+}
+.sm-applybar-text { min-width: 0; flex: 1 1 260px; font-size: var(--fs-sm); color: var(--text-dim); overflow-wrap: anywhere; }
+.sm-applybar.is-dirty .sm-applybar-text { color: var(--text-strong); }
+.sm-applybar-text.field-error { color: var(--danger); }
+.sm-applybar-actions { flex: 0 0 auto; }
+
+.sm-intro { flex-basis: 100%; }
+
+/* ---------- phones: the table becomes a card list (same markup) ---------- */
+@media (max-width: 720px) {
+  .sm-table-wrap { border: 0; border-radius: 0; overflow: visible; }
+  .sm-table, .sm-table tbody { display: block; width: 100%; }
+  .sm-table thead {
+    position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden;
+    clip: rect(0 0 0 0); white-space: nowrap; border: 0;
+  }
+  .sm-table tbody tr {
+    display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: var(--sp-2);
+    grid-template-areas:
+      "model model"
+      "loaded default"
+      "status status"
+      "size size"
+      "device device"
+      "precision precision"
+      "vram vram"
+      "actions actions";
+    margin-bottom: var(--sp-3); padding: var(--sp-3);
+    border-radius: var(--r-card); background: var(--surface); border: 1px solid var(--line);
+  }
+  .sm-table tbody tr:nth-child(2n) { background: var(--surface); }
+  .sm-table tbody tr.sm-row-pending { background: var(--accent-soft); }
+  .sm-table tbody tr.sm-row-default { box-shadow: inset 3px 0 0 var(--accent); }
+  .sm-row-default > td:first-child { box-shadow: none; }
+  .sm-table td {
+    display: flex; align-items: center; justify-content: space-between; gap: var(--sp-3);
+    min-width: 0; padding: 0; border: 0; text-align: right;
+  }
+  .sm-table td::before {
+    content: attr(data-label); flex: 0 0 auto;
+    color: var(--text-dim); font-size: var(--fs-xs); font-weight: var(--fw-bold);
+    text-transform: uppercase; letter-spacing: var(--ls-caps); text-align: left;
+  }
+  .sm-table th.sm-c-check, .sm-table td.sm-c-check { width: auto; }
+  .sm-table td.sm-c-check {
+    justify-content: flex-start; padding: 0 var(--sp-2);
+    border-radius: var(--r-input); background: var(--surface-sunken); border: 1px solid var(--line);
+  }
+  .sm-table td.sm-c-check::before { order: 2; }
+  .sm-table td.sm-c-check .sm-check { order: 1; }
+  .sm-table td.sm-c-model { grid-area: model; display: block; text-align: left; }
+  .sm-table td.sm-c-model::before { content: none; }
+  .sm-table td.sm-c-loaded { grid-area: loaded; }
+  .sm-table td.sm-c-default { grid-area: default; }
+  .sm-table td.sm-c-status { grid-area: status; }
+  .sm-table td.sm-c-size { grid-area: size; white-space: normal; }
+  .sm-table td.sm-c-device { grid-area: device; white-space: normal; }
+  .sm-table td.sm-c-precision { grid-area: precision; white-space: normal; }
+  .sm-table td.sm-c-vram { grid-area: vram; }
+  .sm-table td.sm-c-actions { grid-area: actions; flex-wrap: wrap; justify-content: stretch; gap: var(--sp-2); white-space: normal; }
+  .sm-table td.sm-c-actions:empty { display: none; }
+  .sm-table td.sm-c-actions::before { content: none; }
+  .sm-table td.sm-c-actions > * { flex: 1 1 auto; margin-left: 0; }
+  .sm-table td .sm-cell-stack { justify-items: end; }
+  .sm-table td.empty { display: block; padding: var(--sp-6); text-align: center; }
+  .sm-table td.empty::before { content: none; }
+
+  /* editor row: one column, full card width */
+  .sm-table tbody tr.sm-editor-row {
+    display: block; margin-top: calc(-1 * var(--sp-2)); padding: var(--sp-3);
+    background: var(--surface-sunken); border-color: var(--line);
+  }
+  .sm-editor-row > td { display: block; padding: 0; border: 0; text-align: left; }
+  .sm-editor-row > td::before { content: none; }
+  .sm-field-grid { grid-template-columns: minmax(0, 1fr); }
+  .sm-editor-head > button { flex: 1 1 100%; }
+
+  /* apply bar: status text on its own line, both buttons side by side */
+  .sm-applybar {
+    position: sticky; bottom: var(--sp-3); z-index: 4;
+    background: var(--panel); border-color: var(--panel-border); backdrop-filter: var(--blur);
+  }
+  .sm-applybar-text { flex-basis: 100%; }
+  .sm-applybar-actions { flex: 1 1 100%; flex-wrap: nowrap; }
+  .sm-applybar-actions > button { flex: 1 1 50%; min-width: 0; }
+}
