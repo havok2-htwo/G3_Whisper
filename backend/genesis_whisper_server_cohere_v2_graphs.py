@@ -427,7 +427,7 @@ def install_cohere_v2_graphs(
         graphs.warmup()
     except Exception as exc:
         print(f"[WARNUNG] Cohere 2.0 CUDA-Graphs nicht verfuegbar, eager weiter: {type(exc).__name__}: {exc}", file=sys.stderr)
-        uninstall_cohere_v2_graphs()
+        uninstall_cohere_v2_graphs(graphs)
         return None
     print(
         f"[INFO] Optimierung: Cohere 2.0 CUDA-Graphs aktiv ({graphs.stats['graphs']} Graphen, "
@@ -437,8 +437,17 @@ def install_cohere_v2_graphs(
     return graphs
 
 
-def uninstall_cohere_v2_graphs() -> None:
-    """Drop the recorded graphs and their buffers (model switch or unload); the caller empties the CUDA cache."""
+def uninstall_cohere_v2_graphs(graphs: Optional[CohereV2Graphs] = None) -> None:
+    """Drop recorded graphs and their buffers (model switch or unload); the caller empties the CUDA cache.
 
+    With ``graphs`` only that set (one model's unload must not touch another resident model's graphs), without it
+    every installed set.
+    """
+
+    if graphs is not None:
+        if any(item is graphs for item in _installed):
+            _installed[:] = [item for item in _installed if item is not graphs]
+        graphs.release()
+        return
     while _installed:
         _installed.pop().release()

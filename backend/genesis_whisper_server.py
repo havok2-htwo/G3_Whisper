@@ -52,47 +52,66 @@ def _warmup_audio():
     return _synthetic_warmup_audio(), f"synthetischem {WARMUP_SYNTHETIC_SECONDS:.0f}-s-Clip (kein {WARMUP_SAMPLE.name})"
 
 
-def _warmup_local_asr() -> None:
-    """Eager-load the configured ASR model and run one transcription on a warmup clip so
-    the first real request is already warm (model + cuDNN/compile kernels primed), then
-    release the reserved CUDA cache pool so idle VRAM stays low. Best-effort: a warmup
-    failure (e.g. an unsupported precision) must never block server startup."""
-    import gc
+def _warmup_one_model(model_id: str, settings: dict, audio, audio_label: str) -> None:
+    """Load one served model with its own settings and run one transcription on the warmup clip. Best-effort: a
+    model that is not downloaded or fails to load is logged (the admin page shows it as not ready) and the next
+    served model still loads."""
+
+    from .genesis_whisper_server_gpu import shared_gpu_lease
+    from .genesis_whisper_server_local_asr_engine import (
+        get_cohere_v2_graph_stats,
+        load_local_asr_model,
+        transcribe_local_asr,
+    )
 
     try:
-        from .genesis_whisper_server_gpu import shared_gpu_lease
-        from .genesis_whisper_server_local_asr_engine import (
-            get_cohere_v2_graph_stats,
-            load_local_asr_model,
-            transcribe_local_asr,
+        device = settings.get("local_gpu_device")
+        cache = settings.get("local_model_cache_path")
+        precision = settings.get("local_model_precision", "fp16")
+        language = settings.get("transcription_language") or "auto"
+
+        print(
+            f"[WARMUP] Lade Modell '{model_id}' (device={device}, precision={precision}) und waerme mit {audio_label} ...",
+            file=sys.stderr,
         )
-
-        model_id = current_settings.get("local_model")
-        if not model_id:
-            print("[WARMUP] kein lokales ASR-Modell konfiguriert -> uebersprungen.", file=sys.stderr)
-            return
-        device = current_settings.get("local_gpu_device")
-        cache = current_settings.get("local_model_cache_path")
-        precision = current_settings.get("local_model_precision", "fp16")
-        language = current_settings.get("transcription_language") or "auto"
-        audio, audio_label = _warmup_audio()
-
-        print(f"[WARMUP] Lade Modell '{model_id}' (precision={precision}) und waerme mit {audio_label} ...", file=sys.stderr)
         with shared_gpu_lease():
-            if not load_local_asr_model(model_id, device, cache, precision):
-                print("[WARMUP] Modell-Load fehlgeschlagen -> Warmup uebersprungen.", file=sys.stderr)
+            if not load_local_asr_model(
+                model_id, device, cache, precision, cohere_cuda_graphs=settings.get("cohere_cuda_graphs")
+            ):
+                print(f"[WARMUP] Modell-Load '{model_id}' fehlgeschlagen -> Warmup uebersprungen.", file=sys.stderr)
                 return
 
-            text = transcribe_local_asr(audio, language=language)
-        print(f"[WARMUP] fertig. Beispiel-Transkript: {str(text)[:80]!r}", file=sys.stderr)
+            text = transcribe_local_asr(audio, language=language, model_id=model_id)
+        print(f"[WARMUP] '{model_id}' fertig. Beispiel-Transkript: {str(text)[:80]!r}", file=sys.stderr)
         # The CUDA graphs are captured in load_local_asr_model on this GPU thread; this only reports them.
-        graph_stats = get_cohere_v2_graph_stats()
+        graph_stats = get_cohere_v2_graph_stats(model_id)
         if graph_stats and graph_stats.get("graphs"):
             print(
                 f"[WARMUP] Cohere CUDA-Graphs: {graph_stats['graphs']} Graphen, "
                 f"{graph_stats['graph_memory_mb']} MB, Replays {graph_stats.get('replays', 0)}.",
                 file=sys.stderr,
             )
+    except Exception as exc:
+        print(f"[WARMUP] nicht-kritischer Warmup-Fehler '{model_id}' ({type(exc).__name__}: {exc}).", file=sys.stderr)
+
+
+def _warmup_local_asr() -> None:
+    """Eager-load every served ASR model (loaded_models, the default first, one after the other) and run one
+    transcription each on a warmup clip so the first real request is already warm (model + cuDNN/compile kernels
+    primed), then release the reserved CUDA cache pool so idle VRAM stays low. Best-effort: a warmup failure (e.g.
+    an unsupported precision) must never block server startup or the other models."""
+    import gc
+
+    try:
+        from .genesis_whisper_server_models import model_settings, served_model_ids, settings_snapshot
+
+        settings = settings_snapshot()
+        if not settings.get("local_model"):
+            print("[WARMUP] kein lokales ASR-Modell konfiguriert -> uebersprungen.", file=sys.stderr)
+            return
+        audio, audio_label = _warmup_audio()
+        for model_id in served_model_ids(settings):
+            _warmup_one_model(model_id, model_settings(settings, model_id), audio, audio_label)
     except Exception as exc:
         print(f"[WARMUP] nicht-kritischer Warmup-Fehler ({type(exc).__name__}: {exc}).", file=sys.stderr)
     finally:
@@ -194,6 +213,7 @@ async def startup_server(app: FastAPI):
     print(
         f"Geladene Start-Konfiguration: "
         f"Lokales ASR-Modell='{current_settings['local_model']}', "
+        f"Bereitgestellte Modelle={[entry['id'] for entry in current_settings.get('loaded_models') or []]}, "
         f"Geraet='{current_settings['local_gpu_device']}', "
         f"Precision='{current_settings['local_model_precision']}', "
         f"Sprache='{current_settings['transcription_language']}', "

@@ -7,6 +7,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.responses import JSONResponse
 
 from .genesis_whisper_server_audio import get_audio_duration_seconds, load_audio_file
 from .genesis_whisper_server_auth import authorize_api_key, get_auth_store
@@ -24,6 +25,14 @@ from .genesis_whisper_server_local_asr_engine import (
     get_last_local_asr_load_error,
     load_local_asr_model,
     transcribe_local_asr_batch,
+)
+from .genesis_whisper_server_models import (
+    ModelNotLoadedError,
+    model_settings,
+    processing_key_for,
+    resolve_model_name,
+    served_models,
+    settings_snapshot,
 )
 from .genesis_whisper_server_lid import (
     decide_from_transcription,
@@ -49,28 +58,43 @@ def _normalize_engine(engine: str) -> str:
     raise HTTPException(status_code=400, detail="Es wird nur noch die lokale ASR-Engine unterstuetzt.")
 
 
-def _get_local_processing_key() -> Tuple[str, str, str, str, str]:
-    with settings_lock:
-        model_id = current_settings["local_model"]
-        device = current_settings["local_gpu_device"]
-        cache_path = current_settings["local_model_cache_path"]
-        language = current_settings.get("transcription_language", "auto")
-        precision = current_settings.get("local_model_precision", "fp16")
-    return model_id, device, cache_path, language, precision
+def _get_local_processing_key(model_id: Optional[str] = None) -> Tuple[str, str, str, str, str]:
+    """The processing key of a served model (default: the default model), with its own settings."""
+    return processing_key_for(model_id)
 
 
 def process_local_asr_batch(audio_batch: List[np.ndarray], processing_key: Tuple[str, str, str, str, str]) -> List[str]:
     model_id, device, cache_path, language, precision = processing_key
+    effective = model_settings(settings_snapshot(), model_id)
     with shared_gpu_lease():
-        if not load_local_asr_model(model_id, device, cache_path, precision):
-            load_error = get_last_local_asr_load_error()
+        # A served model that is not resident (failed or interrupted admin load) loads here, as before; a model that
+        # is not in loaded_models never does (load_local_asr_model refuses it, the routing never sends one).
+        if not load_local_asr_model(
+            model_id, device, cache_path, precision, cohere_cuda_graphs=effective.get("cohere_cuda_graphs")
+        ):
+            load_error = get_last_local_asr_load_error(model_id) or get_last_local_asr_load_error()
             detail = "The local ASR model could not be loaded."
             if load_error:
                 detail = f"{detail} Cause: {load_error}"
             raise RuntimeError(detail)
-        with settings_lock:
-            batch_size = max(1, int(current_settings.get("batch_max_segments", len(audio_batch) or 1)))
-        return transcribe_local_asr_batch(audio_batch, language=language, batch_size=batch_size)
+        batch_size = max(1, int(effective.get("batch_max_segments") or len(audio_batch) or 1))
+        return transcribe_local_asr_batch(audio_batch, language=language, batch_size=batch_size, model_id=model_id)
+
+
+def model_not_loaded_response(exc: ModelNotLoadedError) -> JSONResponse:
+    """The OpenAI-style 404 of a model this server does not serve (shared G3 contract)."""
+    return JSONResponse(
+        status_code=404,
+        content={
+            "error": {
+                "code": "model_not_loaded",
+                "message": str(exc),
+                "type": "invalid_request_error",
+                "param": "model",
+                "loaded_models": exc.loaded,
+            }
+        },
+    )
 
 
 def _should_use_batch(voice_ident: bool) -> bool:
@@ -89,6 +113,16 @@ def create_api(app: FastAPI) -> FastAPI:
         engine: str = Form("local", description="Only the local ASR engine is supported."),
         voice_ident: bool = Form(False, description="When true, a voice vector (embedding) is generated as well."),
     ):
+        return await _transcribe_upload(request, file, engine, voice_ident, None)
+
+    async def _transcribe_upload(
+        request: Request,
+        file: UploadFile,
+        engine: str,
+        voice_ident: bool,
+        model_id: Optional[str],
+    ):
+        """/transcribe/ (always the default model) and /v1/audio/transcriptions (the model its ``model`` names)."""
         api_key_id = authorize_api_key(request)
         request_start_time = time.monotonic()
         source_ip = request.client.host if request.client else "unknown"
@@ -110,7 +144,7 @@ def create_api(app: FastAPI) -> FastAPI:
         segment_count = 1
         used_batching = False
 
-        local_processing_key = _get_local_processing_key()
+        local_processing_key = _get_local_processing_key(model_id)
         model_id = local_processing_key[0]
         effective_language = get_effective_transcription_language(model_id, local_processing_key[3])
 
@@ -258,25 +292,33 @@ def create_api(app: FastAPI) -> FastAPI:
     async def list_models_openai(request: Request):
         # Same gate as the transcription routes: open while no API key exists.
         authorize_api_key(request)
-        with settings_lock:
-            local_model = current_settings.get("local_model", "whisper-1")
-        return {
-            "object": "list",
-            "data": [
-                {
-                    "id": local_model,
-                    "object": "model",
-                    "created": int(time.time()),
-                    "owned_by": "genesis"
-                },
-                {
-                    "id": "whisper-1",
-                    "object": "model",
-                    "created": int(time.time()),
-                    "owned_by": "genesis"
-                }
-            ]
-        }
+        # Only the served models (loaded_models), the default first; "loaded" says whether it is resident right now
+        # (false while it loads or after a failed load). whisper-1 last: the generic alias of the default model.
+        created = int(time.time())
+        rows = served_models()
+        data: List[Dict[str, Any]] = [
+            {
+                "id": row["id"],
+                "object": "model",
+                "created": created,
+                "owned_by": "genesis",
+                "default": row["default"],
+                "loaded": row["loaded"],
+            }
+            for row in rows
+        ]
+        data.append(
+            {
+                "id": "whisper-1",
+                "object": "model",
+                "created": created,
+                "owned_by": "genesis",
+                "default": False,
+                "loaded": rows[0]["loaded"],
+                "alias_of": rows[0]["id"],
+            }
+        )
+        return {"object": "list", "data": data}
 
     @app.post("/v1/audio/transcriptions")
     async def transcribe_openai_endpoint(
@@ -288,8 +330,15 @@ def create_api(app: FastAPI) -> FastAPI:
         response_format: Optional[str] = Form("json"),
         temperature: Optional[float] = Form(0.0),
     ):
-        # We call the existing endpoint logic to avoid duplication
-        response = await transcribe_endpoint(request, file=file, engine="local", voice_ident=False)
+        # Which served model: empty or whisper-1 = the default, else a served model's id or alias. Anything else is a
+        # 404 and never a load (unknown_model_fallback maps names that are no catalog model to the default).
+        authorize_api_key(request)
+        settings = settings_snapshot()
+        try:
+            model_id = resolve_model_name(model, settings, unknown_fallback=settings.get("unknown_model_fallback") is True)
+        except ModelNotLoadedError as exc:
+            return model_not_loaded_response(exc)
+        response = await _transcribe_upload(request, file, "local", False, model_id)
         transcription_text = response.get("transcription", "")
         
         if response_format == "text":

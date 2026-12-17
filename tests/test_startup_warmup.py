@@ -2,6 +2,8 @@
 happen at startup. Runs without a GPU: the ASR engine calls are mocked.
 """
 import asyncio
+import contextlib
+import io
 import tempfile
 import unittest
 from pathlib import Path
@@ -74,11 +76,59 @@ class StartupWarmupTests(unittest.TestCase):
         ):
             server._warmup_local_asr()
 
-        load.assert_called_once_with("CohereLabs/cohere-transcribe-2.0", "cpu", "", "bf16")
+        load.assert_called_once_with(
+            "CohereLabs/cohere-transcribe-2.0", "cpu", "", "bf16", cohere_cuda_graphs=True
+        )
         transcribe.assert_called_once()
         audio = transcribe.call_args.args[0]
         self.assertEqual(len(audio), int(server.WARMUP_SYNTHETIC_SECONDS * 16000))
-        self.assertEqual(transcribe.call_args.kwargs, {"language": "de"})
+        self.assertEqual(
+            transcribe.call_args.kwargs, {"language": "de", "model_id": "CohereLabs/cohere-transcribe-2.0"}
+        )
+
+    def test_every_served_model_loads_default_first_each_with_its_own_settings(self) -> None:
+        current_settings.update(
+            {
+                "loaded_models": [
+                    {"id": "openai/whisper-large-v3-turbo", "local_gpu_device": "cuda:1", "local_model_precision": "fp16"},
+                    {"id": "CohereLabs/cohere-transcribe-2.0"},
+                ],
+            }
+        )
+        with (
+            self._missing_sample(),
+            mock.patch.object(engine, "load_local_asr_model", return_value=True) as load,
+            mock.patch.object(engine, "transcribe_local_asr", return_value="") as transcribe,
+            mock.patch.object(engine, "get_cohere_v2_graph_stats", return_value=None),
+        ):
+            server._warmup_local_asr()
+        self.assertEqual(
+            [call.args[:4] for call in load.call_args_list],
+            [
+                ("CohereLabs/cohere-transcribe-2.0", "cpu", "", "bf16"),
+                ("openai/whisper-large-v3-turbo", "cuda:1", "", "fp16"),
+            ],
+        )
+        self.assertEqual(
+            [call.kwargs["model_id"] for call in transcribe.call_args_list],
+            ["CohereLabs/cohere-transcribe-2.0", "openai/whisper-large-v3-turbo"],
+        )
+
+    def test_a_model_that_fails_to_load_does_not_stop_the_next(self) -> None:
+        current_settings["loaded_models"] = [
+            {"id": "CohereLabs/cohere-transcribe-2.0"},
+            {"id": "openai/whisper-large-v3-turbo"},
+        ]
+        with (
+            self._missing_sample(),
+            mock.patch.object(engine, "load_local_asr_model", side_effect=[RuntimeError("OOM"), True]) as load,
+            mock.patch.object(engine, "transcribe_local_asr", return_value="") as transcribe,
+            mock.patch.object(engine, "get_cohere_v2_graph_stats", return_value=None),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            server._warmup_local_asr()
+        self.assertEqual(load.call_count, 2)
+        self.assertEqual(transcribe.call_args.kwargs["model_id"], "openai/whisper-large-v3-turbo")
 
     def test_failed_model_load_skips_the_transcription(self) -> None:
         with (
@@ -118,7 +168,7 @@ class LanguageDetectionWarmupTests(unittest.TestCase):
     def test_no_pass_while_the_asr_model_is_not_loaded(self) -> None:
         # The detector is the ASR model: after a failed ASR load there is nothing to warm, and nothing is loaded here.
         with (
-            mock.patch.dict(engine.local_model_components, {}, clear=True),
+            mock.patch.dict(engine.loaded_asr_models, {}, clear=True),
             mock.patch.object(lid, "detect_languages") as detect,
         ):
             server._warmup_lid()

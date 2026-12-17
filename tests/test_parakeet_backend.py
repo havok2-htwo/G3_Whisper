@@ -80,8 +80,10 @@ class ParakeetBatchTests(unittest.TestCase):
     def test_dispatch_uses_parakeet_without_a_processor(self):
         session = _FakeParakeetSession()
         components = {"model": session, "processor": None, "model_backend": "parakeet"}
-        with mock.patch.dict(engine.local_model_components, components, clear=True):
-            texts = engine.transcribe_local_asr_batch([np.zeros(800, dtype=np.float32)], language="de", batch_size=8)
+        with mock.patch.dict(engine.loaded_asr_models, {PARAKEET_MODEL_ID: components}, clear=True):
+            texts = engine.transcribe_local_asr_batch(
+                [np.zeros(800, dtype=np.float32)], language="de", batch_size=8, model_id=PARAKEET_MODEL_ID
+            )
         self.assertEqual(texts, ["text-800"])
 
 
@@ -116,10 +118,10 @@ class ParakeetLoaderTests(unittest.TestCase):
 class ParakeetVramTests(unittest.TestCase):
     def test_vram_lookup_does_not_assume_torch_parameters(self):
         # ONNX sessions have no .parameters(); the admin benchmark must not crash on them.
-        with mock.patch.dict(admin.local_model_components, {"model": _FakeParakeetSession()}, clear=True), mock.patch(
-            "torch.cuda.is_available", return_value=False
-        ):
-            self.assertIsNone(admin._get_loaded_model_cuda_index())
+        with mock.patch.dict(
+            admin.loaded_asr_models, {PARAKEET_MODEL_ID: {"model": _FakeParakeetSession()}}, clear=True
+        ), mock.patch("torch.cuda.is_available", return_value=False):
+            self.assertIsNone(admin._get_loaded_model_cuda_index(PARAKEET_MODEL_ID))
 
     def test_benchmark_workflow_label_for_parakeet(self):
         self.assertEqual(admin._benchmark_workflow(PARAKEET_MODEL_ID), "parakeet_audio_batch")

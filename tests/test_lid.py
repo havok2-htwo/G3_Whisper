@@ -21,7 +21,7 @@ from backend.genesis_whisper_server_globals import (
     COHERE_LANGUAGE_CODES,
     COHERE_V2_MODEL_ID,
     current_settings,
-    local_model_components,
+    loaded_asr_models,
 )
 from tests.test_cohere_v2_backend import _FakeModel, _FakeProcessor
 
@@ -47,7 +47,7 @@ class _LidCase(unittest.TestCase):
         )
         settings.start()
         self.addCleanup(settings.stop)
-        unloaded = mock.patch.dict(local_model_components, {}, clear=True)
+        unloaded = mock.patch.dict(loaded_asr_models, {}, clear=True)
         unloaded.start()
         self.addCleanup(unloaded.stop)
         components = dict(lid._lid_components)
@@ -65,10 +65,10 @@ class _LidCase(unittest.TestCase):
 
     def load_asr(self, preferred: str = "de") -> _FakeModel:
         model = _FakeModel(preferred=preferred)
-        local_model_components.update(
-            {"model": model, "processor": _FakeProcessor(), "model_backend": "cohere_transcribe_v2",
-             "model_identifier": (COHERE_V2_MODEL_ID, "cpu", "", "bf16")}
-        )
+        loaded_asr_models[COHERE_V2_MODEL_ID] = {
+            "model": model, "processor": _FakeProcessor(), "model_backend": "cohere_transcribe_v2",
+            "model_identifier": (COHERE_V2_MODEL_ID, "cpu", "", "bf16"),
+        }
         return model
 
 
@@ -423,7 +423,7 @@ class SuperchunkRegionTests(unittest.TestCase):
         audio = np.full(16000 * 100, 0.2, dtype=np.float32)
         with (
             mock.patch.object(lid, "superchunk_speech_regions", return_value=regions),
-            mock.patch.dict(local_model_components, {}, clear=True),
+            mock.patch.dict(loaded_asr_models, {}, clear=True),
             contextlib.redirect_stderr(io.StringIO()),
         ):
             items, decision = asyncio.run(lid.decide_transcript_items(asyncio.Lock(), audio))

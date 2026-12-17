@@ -6,7 +6,7 @@ import os
 import threading
 from collections import deque
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional, Tuple
 
 import torch
 
@@ -105,11 +105,23 @@ SUPPORTED_LANGUAGE_OPTIONS: Dict[str, str] = {
     "Chinese / Mandarin (zh)": "zh",
     "Japanese (ja)": "ja",
     "Korean (ko)": "ko",
+    # Whisper and Parakeet only: Cohere Transcribe has no Ukrainian prompt token (see MODEL_BACKEND_LANGUAGES).
+    "Ukrainian (uk)": "uk",
 }
 SUPPORTED_LANGUAGE_VALUES = set(SUPPORTED_LANGUAGE_OPTIONS.values())
 # The languages Cohere Transcribe takes as its decoder prompt, in option order. Language detection only ever
-# chooses among these, so a detected language is always one the ASR model can be prompted with.
-COHERE_LANGUAGE_CODES = tuple(value for value in SUPPORTED_LANGUAGE_OPTIONS.values() if value != "auto")
+# chooses among these, so a detected language is always one the ASR model can be prompted with. Spelled out: the
+# option list also has languages Cohere cannot do (uk).
+COHERE_LANGUAGE_CODES = ("de", "en", "fr", "it", "es", "pt", "el", "nl", "pl", "ar", "vi", "zh", "ja", "ko")
+# The explicit languages each backend serves (request routing and /v2/capabilities language.options). Whisper
+# knows all of them; Parakeet ignores the language and keeps accepting every option, as before several models could
+# be loaded.
+_ALL_EXPLICIT_LANGUAGES = tuple(value for value in SUPPORTED_LANGUAGE_OPTIONS.values() if value != "auto")
+MODEL_BACKEND_LANGUAGES: Dict[str, Tuple[str, ...]] = {
+    "cohere_transcribe_v2": COHERE_LANGUAGE_CODES,
+    "whisper": _ALL_EXPLICIT_LANGUAGES,
+    "parakeet": _ALL_EXPLICIT_LANGUAGES,
+}
 
 SUPPORTED_MODEL_PRECISION_OPTIONS: Dict[str, str] = {
     "BF16": "bf16",
@@ -145,9 +157,37 @@ def get_local_model_label(model_id: str) -> str:
     return model_id
 
 
+def model_supported_languages(model_id: str) -> Tuple[str, ...]:
+    """The explicit languages (no "auto") a catalog model can transcribe, see MODEL_BACKEND_LANGUAGES."""
+    return MODEL_BACKEND_LANGUAGES.get(get_local_model_backend(model_id), _ALL_EXPLICIT_LANGUAGES)
+
+
 def is_local_model_loaded(model_id: str) -> bool:
-    identifier = local_model_components.get("model_identifier")
-    return bool(identifier) and identifier[0] == model_id and local_model_components.get("model") is not None
+    """Whether model_id is resident right now (its slot in loaded_asr_models holds weights)."""
+    slot = loaded_asr_models.get(model_id)
+    return bool(slot) and slot.get("model") is not None
+
+
+def configured_model_ids(settings: Optional[Dict[str, Any]] = None) -> List[str]:
+    """The ids of ``loaded_models`` (the models this server serves), in their saved order.
+
+    Reads current_settings without an argument. A settings dict without the key (an old file before it was
+    normalised, a test fixture) serves exactly its local_model, like before several models could be loaded.
+    """
+    if settings is None:
+        with settings_lock:
+            settings = current_settings.copy()
+    entries = settings.get("loaded_models")
+    ids: List[str] = []
+    if isinstance(entries, list):
+        for entry in entries:
+            raw = entry.get("id") if isinstance(entry, dict) else entry
+            model_id = migrate_legacy_model_id(str(raw or "").strip())
+            if model_id and model_id not in ids:
+                ids.append(model_id)
+    if not ids:
+        ids.append(migrate_legacy_model_id(str(settings.get("local_model") or COHERE_V2_MODEL_ID).strip()))
+    return ids
 
 
 def uses_whisper_backend(model_id: str) -> bool:
@@ -246,12 +286,10 @@ history_lock = threading.Lock()
 batch_state_lock = threading.Lock()
 
 current_settings: Dict[str, Any] = {}
-local_model_components: Dict[str, Any] = {
-    "model": None,
-    "processor": None,
-    "model_identifier": None,
-    "model_backend": None,
-}
+# One slot per resident ASR model: model id -> {"model", "processor", "model_identifier", "model_backend",
+# "cohere_graphs"}. Written only by genesis_whisper_server_local_asr_engine under model_load_lock; a model is
+# loaded only when it is in loaded_models (or by an admin action), see load_local_asr_model.
+loaded_asr_models: Dict[str, Dict[str, Any]] = {}
 transcription_history = deque(maxlen=HISTORY_MAX_LEN)
 batch_history = deque(maxlen=BATCH_HISTORY_MAX_LEN)
 job_history = deque(maxlen=JOB_HISTORY_MAX_LEN)

@@ -87,6 +87,9 @@ details > pre { margin-top: var(--sp-3); max-height: 480px; }
 .model-picker-name .mono { overflow-wrap: anywhere; }
 .model-picker-markers { display: flex; flex-wrap: wrap; gap: var(--sp-1); justify-content: flex-end; }
 .model-picker-action { display: flex; justify-content: flex-end; min-width: 110px; }
+/* Served models: inline checkboxes and the per-model overrides under a row. */
+.check-inline { display: inline-flex; align-items: center; gap: 4px; font-size: 0.9em; }
+.served-overrides { grid-column: 1 / -1; }
 
 /* ---------- playground ---------- */
 .drop-zone {

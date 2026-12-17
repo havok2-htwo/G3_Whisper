@@ -1,7 +1,7 @@
 import json
 import os
 import sys
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from dotenv import load_dotenv
 
@@ -53,7 +53,12 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "segmentation_model_path": "",
     # Live speaker turns in transcript mode; offered only while the seg-3.0 checkpoint is usable.
     "speaker_turns_enabled": True,
+    # /v1/audio/transcriptions with a model name that is no catalog model at all (e.g. a client's own default):
+    # False = 404 model_not_loaded, True = the default model. A catalog id that is not in loaded_models is always 404.
+    "unknown_model_fallback": False,
     "model_profiles": {},
+    # "loaded_models" (the models this server serves, see _normalize_loaded_models) is deliberately not listed here:
+    # without the key it is derived from local_model, so DEFAULT_SETTINGS plus any local_model stays consistent.
 }
 
 # Keys a preset may set: model choice, device, precision, batching, scheduler and VRAM behaviour. Machine-specific
@@ -111,6 +116,20 @@ SERVICE_SETTINGS_FIELDS: Tuple[str, ...] = (
     "segmentation_model_path",
     "speaker_turns_enabled",
     "debug_retain_history_audio",
+    "unknown_model_fallback",
+)
+
+# Per-model overrides an entry of loaded_models may carry (missing = the value the model runs with today: the
+# top-level settings for the default model, its model profile or start tier for any other, see
+# genesis_whisper_server_models.model_settings). Only what the per-model code path reads: the load (device,
+# precision, Cohere CUDA graphs), the inference batch size and the language used when a request names none. The
+# scheduler, ReDimNet and the CUDA trim are one per process and stay service-wide.
+LOADED_MODEL_OVERRIDE_KEYS: Tuple[str, ...] = (
+    "local_gpu_device",
+    "local_model_precision",
+    "batch_max_segments",
+    "cohere_cuda_graphs",
+    "transcription_language",
 )
 
 
@@ -175,6 +194,60 @@ def _normalize_model_profiles(profiles: Any) -> Dict[str, Dict[str, Any]]:
     return {**inherited, **normalized}
 
 
+def _normalize_loaded_models(value: Any, local_model: str) -> List[Dict[str, Any]]:
+    """loaded_models: catalog ids only, no repeats, order kept, each override checked like a saved setting.
+
+    An entry is ``{"id": ..., <LOADED_MODEL_OVERRIDE_KEYS>...}``; a bare id string is accepted, unknown keys are
+    dropped.
+    Missing, empty or unusable (an old settings file): ``[{"id": local_model}]``, so such a file serves exactly what
+    it served before.
+    """
+    valid_models = set(LOCAL_ASR_MODEL_MAP.values())
+    entries: List[Dict[str, Any]] = []
+    seen = set()
+    for raw in value if isinstance(value, list) else []:
+        if isinstance(raw, str):
+            raw = {"id": raw}
+        if not isinstance(raw, dict):
+            continue
+        model_id = migrate_legacy_model_id(str(raw.get("id") or "").strip())
+        if model_id not in valid_models or model_id in seen:
+            continue
+        seen.add(model_id)
+        entry: Dict[str, Any] = {"id": model_id}
+        sent = {
+            key: raw[key]
+            for key in LOADED_MODEL_OVERRIDE_KEYS
+            if key in raw and raw[key] is not None and not (isinstance(raw[key], str) and not raw[key].strip())
+        }
+        if sent:
+            # With the model, so an invalid precision falls back to this model's default.
+            checked = normalize_settings({**sent, "local_model": model_id})
+            entry.update({key: checked[key] for key in sent})
+        entries.append(entry)
+    return entries or [{"id": local_model}]
+
+
+def with_default_model(settings: Dict[str, Any], model_id: str) -> Dict[str, Any]:
+    """settings with model_id as local_model (the default model), its loaded_models kept consistent.
+
+    A model that is not served yet takes the place of the previous default's entry (the single-model "switch" of
+    the model selection and of a PUT with local_model); a model that is served already just becomes the default.
+    """
+    previous = str(settings.get("local_model") or "")
+    entries = _normalize_loaded_models(settings.get("loaded_models"), previous or model_id)
+    if not any(entry["id"] == model_id for entry in entries):
+        replaced = False
+        for index, entry in enumerate(entries):
+            if entry["id"] == previous:
+                entries[index] = {"id": model_id}
+                replaced = True
+                break
+        if not replaced:
+            entries.insert(0, {"id": model_id})
+    return {**settings, "local_model": model_id, "loaded_models": entries}
+
+
 def normalize_settings(settings: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     source = settings or {}
     normalized: Dict[str, Any] = {}
@@ -184,7 +257,13 @@ def normalize_settings(settings: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     local_model = migrate_legacy_model_id(
         str(source.get("local_model", DEFAULT_SETTINGS["local_model"])).strip() or DEFAULT_SETTINGS["local_model"]
     )
-    normalized["local_model"] = local_model if local_model in valid_models else DEFAULT_SETTINGS["local_model"]
+    local_model = local_model if local_model in valid_models else DEFAULT_SETTINGS["local_model"]
+    # The default model must be one of the served models; otherwise the first served one is the default.
+    loaded_models = _normalize_loaded_models(source.get("loaded_models"), local_model)
+    if local_model not in {entry["id"] for entry in loaded_models}:
+        local_model = loaded_models[0]["id"]
+    normalized["local_model"] = local_model
+    normalized["loaded_models"] = loaded_models
     normalized["local_gpu_device"] = str(source.get("local_gpu_device", DEFAULT_SETTINGS["local_gpu_device"])).strip() or DEFAULT_SETTINGS["local_gpu_device"]
     fallback_precision = default_model_precision(normalized["local_model"])
     configured_precision = str(source.get("local_model_precision", fallback_precision)).strip().lower()
@@ -281,6 +360,11 @@ def normalize_settings(settings: Optional[Dict[str, Any]]) -> Dict[str, Any]:
         configured_history_audio_debug
         if isinstance(configured_history_audio_debug, bool)
         else DEFAULT_SETTINGS["debug_retain_history_audio"]
+    )
+
+    configured_fallback = source.get("unknown_model_fallback", DEFAULT_SETTINGS["unknown_model_fallback"])
+    normalized["unknown_model_fallback"] = (
+        configured_fallback if isinstance(configured_fallback, bool) else DEFAULT_SETTINGS["unknown_model_fallback"]
     )
 
     normalized["model_profiles"] = _normalize_model_profiles(source.get("model_profiles"))

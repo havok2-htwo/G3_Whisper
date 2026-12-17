@@ -8,7 +8,21 @@ export type AdminOption = {
 export type ModelOption = AdminOption & {
   backend: string;
   active: boolean;
+  // In loaded_models: the server serves it (it may still be loading or have failed).
+  served?: boolean;
   loaded: boolean;
+};
+
+// One entry of loaded_models. A missing override means the value the model runs with without one.
+export type LoadedModelEntry = {
+  id: string;
+  local_gpu_device?: string;
+  local_model_precision?: string;
+  batch_max_segments?: number;
+  cohere_cuda_graphs?: boolean;
+  transcription_language?: string;
+  // Explicit request languages the server routes to this model.
+  languages?: string[];
 };
 
 export type AdminSettings = {
@@ -32,6 +46,8 @@ export type AdminSettings = {
   huggingface_token_set?: boolean;
   segmentation_model_path: string;
   speaker_turns_enabled: boolean;
+  unknown_model_fallback?: boolean;
+  loaded_models?: LoadedModelEntry[];
   model_profiles?: Record<string, Partial<AdminSettings>>;
 };
 
@@ -81,6 +97,11 @@ export type ManagedModel = {
   label: string;
   backend: string;
   active: boolean;
+  served?: boolean;
+  serving_state?: "resident" | "failed" | "not_loaded" | null;
+  load_error?: string | null;
+  device?: string | null;
+  weights_mb?: number | null;
   loaded: boolean;
   status: string;
   local_path: string | null;
@@ -104,6 +125,7 @@ export type SettingsResponse = {
   loaded_model_identifier: string[] | null;
   model_fields: Record<string, string[]>;
   service_fields: string[];
+  model_override_fields?: string[];
 };
 
 export type SettingsSaveResponse = SettingsResponse & {
@@ -111,6 +133,7 @@ export type SettingsSaveResponse = SettingsResponse & {
   model_reloaded: boolean;
   model_loaded: boolean | null;
   load_error: string | null;
+  load_errors?: Record<string, string>;
 };
 
 export type StatsResponse = {
@@ -189,6 +212,8 @@ export type KnownSpeakerProfile = {
 export type AudioProcessRequest = {
   schema_version: "2.0";
   mode: AudioProcessMode;
+  // One of the served models; without it the server picks (default model, or by language).
+  model?: string;
   diarization?: {
     expected_speakers?: number;
     known_speakers: KnownSpeakerProfile[];
@@ -443,6 +468,7 @@ export const ACTIVE_MODEL_CHANGED = "active_model_changed";
 export async function saveSettings(settings: AdminSettings, token?: { draft: string; clear: boolean }) {
   const {
     local_model: _localModel,
+    loaded_models: _loadedModels,
     model_profiles: _modelProfiles,
     huggingface_token: _maskedToken,
     huggingface_token_set: _tokenSet,
@@ -465,6 +491,15 @@ export async function selectModel(modelId: string) {
   return requestJson<SettingsSaveResponse>("/api/admin/models/select", {
     method: "POST",
     body: JSON.stringify({ model_id: modelId }),
+  });
+}
+
+// Which models the server serves (loaded_models) and the default among them. The server loads added models, unloads
+// removed ones and reloads only entries whose load values changed; the others keep serving.
+export async function setServedModels(loadedModels: LoadedModelEntry[], defaultModel: string) {
+  return requestJson<SettingsSaveResponse>("/api/admin/models/served", {
+    method: "PUT",
+    body: JSON.stringify({ loaded_models: loadedModels, default_model: defaultModel }),
   });
 }
 
@@ -587,10 +622,13 @@ export async function getPerf(signal?: AbortSignal) {
   return requestJson<PerfSnapshot>("/api/admin/perf", { method: "GET", signal });
 }
 
-export async function runBenchmark(file: File, repeatCount: number) {
+export async function runBenchmark(file: File, repeatCount: number, modelId?: string) {
   const formData = new FormData();
   formData.append("file", file);
   formData.append("repeat_count", String(repeatCount));
+  if (modelId) {
+    formData.append("model_id", modelId);
+  }
 
   const response = await fetch("/api/admin/benchmark", {
     method: "POST",

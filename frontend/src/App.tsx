@@ -10,6 +10,7 @@ import {
   ApiKeyInfo,
   BenchmarkResponse,
   HistoryEntry,
+  LoadedModelEntry,
   ManagedModel,
   QueueResponse,
   SettingsPreset,
@@ -41,6 +42,7 @@ import {
   savePreset,
   saveSettings,
   selectModel,
+  setServedModels,
   whoami,
 } from "./api";
 import { ApiKeysPanel } from "./ApiKeysPanel";
@@ -136,10 +138,18 @@ const emptySettings: AdminSettings = {
   huggingface_token_set: false,
   segmentation_model_path: "",
   speaker_turns_enabled: true,
+  unknown_model_fallback: false,
 };
 
-// Keys that are not edited through the settings form (or only through the token field).
-const NON_FORM_KEYS = new Set<string>(["model_profiles", "huggingface_token", "huggingface_token_set", "local_model"]);
+// Keys that are not edited through the settings form (or only through the token field). loaded_models is edited in
+// the Models tab (Served models) and saved through its own endpoint.
+const NON_FORM_KEYS = new Set<string>([
+  "model_profiles",
+  "huggingface_token",
+  "huggingface_token_set",
+  "local_model",
+  "loaded_models",
+]);
 
 // --------------------------------------------------------------------------------------------------- formatting
 
@@ -552,6 +562,237 @@ function ModelPicker({ models, locked, selectingModelId, startingDownloadId, onL
   );
 }
 
+type ServedModelsEditorProps = {
+  models: ManagedModel[];
+  served: LoadedModelEntry[];
+  defaultModel: string;
+  devices: AdminOption[];
+  precisions: AdminOption[];
+  languages: AdminOption[];
+  locked: boolean;
+  busy: boolean;
+  onApply: (entries: LoadedModelEntry[], defaultModel: string) => void;
+};
+
+const SERVING_STATE_LABEL: Record<string, { text: string; tone: string }> = {
+  resident: { text: "Resident", tone: "ok" },
+  failed: { text: "Failed", tone: "danger" },
+  not_loaded: { text: "Not resident", tone: "plain" },
+};
+
+function cleanEntry(entry: LoadedModelEntry): LoadedModelEntry {
+  const next: LoadedModelEntry = { id: entry.id };
+  if (entry.local_gpu_device) next.local_gpu_device = entry.local_gpu_device;
+  if (entry.local_model_precision) next.local_model_precision = entry.local_model_precision;
+  if (typeof entry.batch_max_segments === "number" && entry.batch_max_segments > 0) next.batch_max_segments = entry.batch_max_segments;
+  if (typeof entry.cohere_cuda_graphs === "boolean") next.cohere_cuda_graphs = entry.cohere_cuda_graphs;
+  if (entry.transcription_language) next.transcription_language = entry.transcription_language;
+  if (entry.languages && entry.languages.length > 0) next.languages = entry.languages;
+  return next;
+}
+
+/** "Loaded" per downloaded model, one default among them and each model's own overrides (blank = global). */
+function ServedModelsEditor({
+  models, served, defaultModel, devices, precisions, languages, locked, busy, onApply,
+}: ServedModelsEditorProps) {
+  const serverKey = JSON.stringify([served, defaultModel]);
+  const [draft, setDraft] = useState<LoadedModelEntry[]>(served);
+  const [draftDefault, setDraftDefault] = useState(defaultModel);
+  const [editing, setEditing] = useState<string | null>(null);
+  const appliedKey = useRef(serverKey);
+  useEffect(() => {
+    if (appliedKey.current !== serverKey) {
+      appliedKey.current = serverKey;
+      setDraft(served);
+      setDraftDefault(defaultModel);
+    }
+  }, [serverKey, served, defaultModel]);
+
+  const servedIds = new Set(draft.map((entry) => entry.id));
+  const candidates = models.filter((model) => model.status === "ready" || model.served || servedIds.has(model.id));
+  const dirty = JSON.stringify([draft.map(cleanEntry), draftDefault]) !== JSON.stringify([served.map(cleanEntry), defaultModel]);
+  const languageOptions = languages.filter((option) => option.value !== "auto");
+
+  function toggle(model: ManagedModel, checked: boolean) {
+    setDraft((current) => {
+      if (checked) return current.some((entry) => entry.id === model.id) ? current : [...current, { id: model.id }];
+      const next = current.filter((entry) => entry.id !== model.id);
+      if (draftDefault === model.id && next.length > 0) setDraftDefault(next[0].id);
+      return next;
+    });
+  }
+
+  function update(id: string, patch: Partial<LoadedModelEntry>) {
+    setDraft((current) => current.map((entry) => (entry.id === id ? { ...entry, ...patch } : entry)));
+  }
+
+  if (candidates.length === 0) {
+    return <div className="state"><span className="spinner" />Loading models…</div>;
+  }
+  return (
+    <div className="model-picker">
+      {candidates.map((model) => {
+        const entry = draft.find((item) => item.id === model.id);
+        const state = model.serving_state ? SERVING_STATE_LABEL[model.serving_state] : null;
+        const isCohere = model.backend === "cohere_transcribe_v2";
+        return (
+          <div className={`model-picker-row ${draftDefault === model.id && entry ? "active" : ""}`} key={model.id}>
+            <div className="model-picker-name">
+              <strong>{model.label}</strong>
+              <span className="mono hint">{model.id}</span>
+              {model.serving_state && (
+                <span className="hint">
+                  {model.device ? `Device ${model.device}` : "Device —"}
+                  {typeof model.weights_mb === "number" ? ` · weights ${fmt(model.weights_mb / 1024, 2)} GB` : ""}
+                </span>
+              )}
+              {model.load_error && <span className="field-error">{model.load_error}</span>}
+            </div>
+            <div className="model-picker-markers">
+              <label className="check-inline">
+                <input
+                  type="checkbox"
+                  checked={Boolean(entry)}
+                  disabled={locked || busy || (Boolean(entry) && draft.length === 1) || (!entry && model.status !== "ready")}
+                  onChange={(event) => toggle(model, event.target.checked)}
+                />{" "}
+                Loaded
+              </label>
+              <label className="check-inline">
+                <input
+                  type="radio"
+                  name="served-default"
+                  checked={draftDefault === model.id}
+                  disabled={locked || busy || !entry}
+                  onChange={() => setDraftDefault(model.id)}
+                />{" "}
+                Default
+              </label>
+              {state && <span className={`badge ${state.tone}`}>{state.text}</span>}
+            </div>
+            <div className="model-picker-action">
+              {entry && (
+                <button
+                  type="button"
+                  className="secondary-button small-button"
+                  onClick={() => setEditing(editing === model.id ? null : model.id)}
+                  disabled={locked || busy}
+                >
+                  {editing === model.id ? "Close" : "Overrides"}
+                </button>
+              )}
+            </div>
+            {entry && editing === model.id && (
+              <div className="form-grid served-overrides">
+                <label>
+                  <span>Device</span>
+                  <select
+                    value={entry.local_gpu_device ?? ""}
+                    onChange={(event) => update(model.id, { local_gpu_device: event.target.value || undefined })}
+                  >
+                    <option value="">Global setting</option>
+                    {devices.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
+                  </select>
+                </label>
+                {model.backend !== "parakeet" && (
+                  <label>
+                    <span>Precision</span>
+                    <select
+                      value={entry.local_model_precision ?? ""}
+                      onChange={(event) => update(model.id, { local_model_precision: event.target.value || undefined })}
+                    >
+                      <option value="">Model default / profile</option>
+                      {precisions.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
+                    </select>
+                  </label>
+                )}
+                <label>
+                  <span>Inference batch size</span>
+                  <input
+                    type="number"
+                    min={1}
+                    step={1}
+                    placeholder="Global setting"
+                    value={entry.batch_max_segments ?? ""}
+                    onChange={(event) =>
+                      update(model.id, { batch_max_segments: event.target.value ? Number(event.target.value) : undefined })
+                    }
+                  />
+                </label>
+                {isCohere && (
+                  <label>
+                    <span>CUDA graphs</span>
+                    <select
+                      value={entry.cohere_cuda_graphs === undefined ? "" : entry.cohere_cuda_graphs ? "on" : "off"}
+                      onChange={(event) =>
+                        update(model.id, {
+                          cohere_cuda_graphs: event.target.value === "" ? undefined : event.target.value === "on",
+                        })
+                      }
+                    >
+                      <option value="">Global setting</option>
+                      <option value="on">On</option>
+                      <option value="off">Off</option>
+                    </select>
+                  </label>
+                )}
+                {model.backend !== "parakeet" && (
+                  <label>
+                    <span>Language without request language</span>
+                    <select
+                      value={entry.transcription_language ?? ""}
+                      onChange={(event) => update(model.id, { transcription_language: event.target.value || undefined })}
+                    >
+                      <option value="">Model profile / global</option>
+                      {languages.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
+                    </select>
+                  </label>
+                )}
+                <label>
+                  <span>Route these request languages here</span>
+                  <select
+                    multiple
+                    value={entry.languages ?? []}
+                    onChange={(event) =>
+                      update(model.id, { languages: Array.from(event.target.selectedOptions).map((option) => option.value) })
+                    }
+                  >
+                    {languageOptions.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
+                  </select>
+                  <span className="hint">A request with one of these languages goes to this model (first match wins).</span>
+                </label>
+              </div>
+            )}
+          </div>
+        );
+      })}
+      <div className="form-actions button-row">
+        <button
+          type="button"
+          disabled={locked || busy || !dirty || draft.length === 0 || !servedIds.has(draftDefault)}
+          aria-busy={busy || undefined}
+          onClick={() => onApply(draft.map(cleanEntry), draftDefault)}
+        >
+          {busy ? "Applying…" : "Apply served models"}
+        </button>
+        {dirty && (
+          <button
+            type="button"
+            className="secondary-button"
+            disabled={busy}
+            onClick={() => {
+              setDraft(served);
+              setDraftDefault(defaultModel);
+            }}
+          >
+            Discard
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
+
 // --------------------------------------------------------------------------------------------------- app
 
 export default function App() {
@@ -620,11 +861,16 @@ export default function App() {
   const [modelActionId, setModelActionId] = useState<string | null>(null);
   const [modelActionKind, setModelActionKind] = useState<"refresh" | "download" | "delete" | null>(null);
   const [selectingModelId, setSelectingModelId] = useState<string | null>(null);
+  const [servedBusy, setServedBusy] = useState(false);
+  const [benchmarkModel, setBenchmarkModel] = useState("");
+  const [pipelineModel, setPipelineModel] = useState("");
   const [historyActions, setHistoryActions] = useState<Record<string, HistoryActionKind>>({});
   const [historyActionErrors, setHistoryActionErrors] = useState<Record<string, string>>({});
   const hasDownloadingModels = managedModels.some((model) => model.status === "downloading");
   const isReady = authState === "ready";
-  const modelSelectRunning = selectingModelId !== null;
+  const modelSelectRunning = selectingModelId !== null || servedBusy;
+  // Only served models: the playground and the benchmark never reach a model the server does not serve.
+  const servedModelOptions = settingsOptions.models.filter((option) => option.served);
   const activeModelOption = settingsOptions.models.find((option) => option.value === settingsForm.local_model);
   const activeModelFields = activeModelOption ? (modelFields[activeModelOption.backend] ?? []) : [];
   const modelPresets = presets.filter(
@@ -1166,6 +1412,35 @@ export default function App() {
     }
   }
 
+  async function handleApplyServedModels(entries: LoadedModelEntry[], defaultModel: string) {
+    setServedBusy(true);
+    try {
+      const response = await setServedModels(entries, defaultModel);
+      startTransition(() => {
+        // A new default brings its own values into the settings form, service-wide edits stay.
+        applySettings(response, defaultModel === settingsForm.local_model ? "all" : "service");
+      });
+      const errors = Object.entries(response.load_errors ?? {});
+      if (errors.length > 0) {
+        toast.error(`Not loaded: ${errors.map(([id, error]) => `${id} (${error})`).join("; ")}`);
+      } else {
+        toast.ok("Served models applied.");
+      }
+      await refreshOperationalData();
+    } catch (error) {
+      if (handleApiError(error, "Could not apply the served models")) {
+        return;
+      }
+      try {
+        applySettings(await getSettings(), "all");
+      } catch {
+        // The apply error above is the one the admin needs.
+      }
+    } finally {
+      setServedBusy(false);
+    }
+  }
+
   async function handleDeleteModel(model: ManagedModel) {
     if (
       !window.confirm(
@@ -1271,7 +1546,11 @@ export default function App() {
       return;
     }
 
-    let request: AudioProcessRequest = { schema_version: "2.0", mode: pipelineMode };
+    let request: AudioProcessRequest = {
+      schema_version: "2.0",
+      mode: pipelineMode,
+      ...(pipelineModel && pipelineMode !== "embedding" ? { model: pipelineModel } : {}),
+    };
     try {
       if (pipelineMode === "diarization") {
         const knownSpeakers = parseKnownSpeakerProfiles(pipelineKnownSpeakers);
@@ -1350,7 +1629,7 @@ export default function App() {
     setBenchmarkError("");
     setBenchmarkResult(null);
     try {
-      const result = await runBenchmark(benchmarkFile, benchmarkRepeatCount);
+      const result = await runBenchmark(benchmarkFile, benchmarkRepeatCount, benchmarkModel || undefined);
       setBenchmarkResult(result);
       toast.ok(`Benchmark finished: ${formatValue(result.repeat_count)} run(s) in ${formatMs(result.total_wall_time_ms)}.`);
       await refreshOperationalData();
@@ -1855,6 +2134,19 @@ export default function App() {
                   <span className="hint">{PIPELINE_MODES.find((entry) => entry.value === pipelineMode)?.description}</span>
                 </label>
 
+                {pipelineMode !== "embedding" && (
+                  <label>
+                    <span>ASR model</span>
+                    <select value={pipelineModel} onChange={(event) => setPipelineModel(event.target.value)}>
+                      <option value="">Server's choice (default, or by language)</option>
+                      {servedModelOptions.map((option) => (
+                        <option key={option.value} value={option.value}>{option.label}</option>
+                      ))}
+                    </select>
+                    <span className="hint">Only the models this server serves. Sent as request.model.</span>
+                  </label>
+                )}
+
                 <label>
                   <span>Client API key (optional)</span>
                   <input
@@ -2182,8 +2474,9 @@ export default function App() {
                 <h2 id="picker-title">Active model</h2>
                 <span className="dim">Loaded: <strong>{loadedModelLabel}</strong>{loadedModelId ? ` · ${loadedModelSub}` : ""}</span>
                 <p className="hint">
-                  The service runs one ASR model. Load switches it right away and brings that model's saved settings
-                  along; presets and settings in the Settings tab always belong to the active model.
+                  The active model is the default of the served models. Load switches it right away (it takes the old
+                  default's place among the served models) and brings that model's saved settings along; presets and
+                  settings in the Settings tab always belong to the active model.
                 </p>
               </div>
               <ModelPicker
@@ -2193,6 +2486,30 @@ export default function App() {
                 startingDownloadId={modelActionKind === "download" ? modelActionId : null}
                 onLoad={(model) => void handleSelectModel(model)}
                 onDownload={(model) => void handleDownloadModel(model)}
+              />
+            </section>
+
+            <section className="panel" aria-labelledby="served-title">
+              <div className="panel-head">
+                <h2 id="served-title">Served models</h2>
+                <p className="hint">
+                  Only the server decides what is loaded: clients can use exactly the models ticked here (GET /v1/models
+                  lists them, default first) and never load another one. Requests without a model use the default; v2
+                  requests with an explicit language go to the model that routes it, else the default if it can do the
+                  language. Overrides apply to one model only; blank fields use the global settings. Applying loads added
+                  models, unloads removed ones and reloads only models whose load values changed.
+                </p>
+              </div>
+              <ServedModelsEditor
+                models={managedModels}
+                served={settingsBaseline.current.loaded_models ?? []}
+                defaultModel={settingsBaseline.current.local_model}
+                devices={settingsOptions.devices}
+                precisions={settingsOptions.precisions}
+                languages={settingsOptions.languages}
+                locked={modelSelectRunning || saveBusy}
+                busy={servedBusy}
+                onApply={(entries, defaultModel) => void handleApplyServedModels(entries, defaultModel)}
               />
             </section>
 
@@ -2583,6 +2900,20 @@ export default function App() {
                         }
                       />
                     )}
+                    {serviceFields.includes("unknown_model_fallback") && (
+                      <CheckField
+                        label="Map unknown model names to the default model"
+                        checked={settingsForm.unknown_model_fallback ?? false}
+                        onChange={(value) => updateSetting("unknown_model_fallback", value)}
+                        hint={
+                          <>
+                            Only for <code>/v1/audio/transcriptions</code> with a name that is no catalog model at all
+                            (e.g. a client's own default). Off: 404 <code>model_not_loaded</code>. A catalog model that
+                            is not served is always 404; nothing is ever loaded by a request.
+                          </>
+                        }
+                      />
+                    )}
                     {serviceFields.includes("debug_retain_history_audio") && (
                       <CheckField
                         tone="warn"
@@ -2639,6 +2970,16 @@ export default function App() {
                 <span>Audio or video file</span>
                 <input type="file" accept="audio/*,video/*" onChange={(event) => selectPipelineFile(event.target.files?.[0] ?? null)} />
                 <span className="hint">{benchmarkFile ? `${benchmarkFile.name} · ${formatBytes(benchmarkFile.size)}` : "No file chosen."}</span>
+              </label>
+              <label>
+                <span>ASR model</span>
+                <select value={benchmarkModel} onChange={(event) => setBenchmarkModel(event.target.value)}>
+                  <option value="">Default model</option>
+                  {servedModelOptions.map((option) => (
+                    <option key={option.value} value={option.value}>{option.label}</option>
+                  ))}
+                </select>
+                <span className="hint">Only served models; the benchmark never changes what is loaded.</span>
               </label>
               <label>
                 <span>Repeats (parallel)</span>

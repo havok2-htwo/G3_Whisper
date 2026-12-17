@@ -25,6 +25,7 @@ from backend import genesis_whisper_server_storage as storage
 from backend import genesis_whisper_server_v2 as v2
 from backend.genesis_whisper_server_batching import ModelFailoverError, WhisperBatchManager
 from backend.genesis_whisper_server_globals import (
+    COHERE_LANGUAGE_CODES,
     COHERE_V2_MODEL_ID,
     LEGACY_COHERE_MODEL_ID,
     LOCAL_ASR_MODEL_MAP,
@@ -165,9 +166,9 @@ class _AdminCase(unittest.TestCase):
             mock.patch.object(presets, "_cuda_cards_mib", return_value=[]),
             mock.patch.object(admin, "list_model_statuses", side_effect=lambda _path: self.statuses),
             mock.patch.object(admin, "_load_model_for_settings", side_effect=self.fake_load),
-            mock.patch.object(admin, "get_last_local_asr_load_error", side_effect=lambda: self.load_error),
+            mock.patch.object(admin, "get_last_local_asr_load_error", side_effect=lambda *_: self.load_error),
             mock.patch.object(admin, "_apply_voice_model_settings", return_value={}),
-            mock.patch.dict(admin.local_model_components, {"model": None, "model_identifier": None}, clear=True),
+            mock.patch.dict(admin.loaded_asr_models, {}, clear=True),
         ):
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -194,17 +195,25 @@ class _AdminCase(unittest.TestCase):
         )
 
     def mark_loaded(self, model_id) -> None:
-        admin.local_model_components.update({"model": object(), "model_identifier": (model_id, "auto", "cache", "fp16")})
+        """model_id is the only resident model."""
+        admin.loaded_asr_models.clear()
+        admin.loaded_asr_models[model_id] = {"model": object(), "model_identifier": (model_id, "auto", "cache", "fp16")}
 
     def fake_load(self, settings) -> bool:
+        # Like the engine: a load fills (or, failing, empties) only this model's own slot.
         model_id = settings["local_model"]
         self.loaded.append(model_id)
         if model_id in self.failing:
-            admin.local_model_components.update({"model": None, "model_identifier": None})
+            admin.loaded_asr_models.pop(model_id, None)
             self.load_error = f"OSError: cannot load {model_id}"
             return False
         self.load_error = None
-        self.mark_loaded(model_id)
+        admin.loaded_asr_models[model_id] = {
+            "model": object(),
+            "model_identifier": (
+                model_id, settings.get("local_gpu_device", "auto"), "cache", settings.get("local_model_precision", "fp16")
+            ),
+        }
         return True
 
     def select(self, model_id):
@@ -255,7 +264,7 @@ class SettingsResponseTests(_AdminCase):
         self.mark_loaded(WHISPER_TURBO)
         options = self.client.get("/api/admin/settings").json()["options"]["models"]
         self.assertEqual({item["value"]: item["loaded"] for item in options}[COHERE_V2_MODEL_ID], False)
-        admin.local_model_components.update({"model": None, "model_identifier": None})
+        admin.loaded_asr_models.clear()
         options = self.client.get("/api/admin/settings").json()["options"]["models"]
         self.assertFalse(any(item["loaded"] for item in options))
 
@@ -345,7 +354,7 @@ class SelectModelTests(_AdminCase):
         self.assertFalse(os.path.exists(self.settings_file))
 
     def test_the_active_model_loads_when_it_is_not_loaded(self) -> None:
-        admin.local_model_components.update({"model": None, "model_identifier": None})
+        admin.loaded_asr_models.clear()
         self.load_error = "OSError: disk"
         response = self.select(COHERE_V2_MODEL_ID)
         self.assertEqual(response.status_code, 200, response.text)
@@ -353,11 +362,11 @@ class SelectModelTests(_AdminCase):
         self.assertTrue(body["ok"] and body["model_reloaded"] and body["model_loaded"])
         self.assertIsNone(body["load_error"])
         self.assertEqual(self.loaded, [COHERE_V2_MODEL_ID])
-        self.assertEqual(admin.local_model_components["model_identifier"][0], COHERE_V2_MODEL_ID)
+        self.assertEqual(list(admin.loaded_asr_models), [COHERE_V2_MODEL_ID])
         self.assertFalse(os.path.exists(self.settings_file))
 
     def test_a_retry_that_fails_reports_the_real_error_and_keeps_the_selection(self) -> None:
-        admin.local_model_components.update({"model": None, "model_identifier": None})
+        admin.loaded_asr_models.clear()
         before = admin.current_settings.copy()
         self.failing.add(COHERE_V2_MODEL_ID)
         response = self.select(COHERE_V2_MODEL_ID)
@@ -371,7 +380,7 @@ class SelectModelTests(_AdminCase):
         self.assertTrue(self.select(COHERE_V2_MODEL_ID).json()["model_loaded"])
 
     def test_a_retry_of_a_model_that_is_gone_is_409_and_never_loaded(self) -> None:
-        admin.local_model_components.update({"model": None, "model_identifier": None})
+        admin.loaded_asr_models.clear()
         self.statuses = status_rows(ready=())
         self.assertEqual(self.select(COHERE_V2_MODEL_ID).status_code, 409)
         self.assertEqual(self.loaded, [])
@@ -505,7 +514,7 @@ class SelectModelTests(_AdminCase):
         self.assertEqual(self.saved()["local_model"], COHERE_V2_MODEL_ID)
         self.assertEqual(admin.current_settings, before)
         self.assertEqual(self.saved()["batch_max_segments"], 7)
-        self.assertEqual(admin.local_model_components["model_identifier"][0], COHERE_V2_MODEL_ID)
+        self.assertEqual(list(admin.loaded_asr_models), [COHERE_V2_MODEL_ID])
         admin._apply_voice_model_settings.assert_not_called()
 
     def test_a_load_that_raises_is_handled_like_a_failed_one(self) -> None:
@@ -749,7 +758,7 @@ class FailedSelectionQueueTests(_AdminCase):
         self.run_failing_selection(scenario)
         self.assertEqual(self.loaded, [WHISPER_TURBO, COHERE_V2_MODEL_ID, COHERE_V2_MODEL_ID])
         self.assertEqual(self.served, [(COHERE_V2_MODEL_ID, "auto", "cache", "fr", "bf16")])
-        self.assertEqual(admin.local_model_components["model_identifier"][0], COHERE_V2_MODEL_ID)
+        self.assertEqual(list(admin.loaded_asr_models), [COHERE_V2_MODEL_ID])
 
     def test_a_job_that_prepared_its_chunks_past_the_rollback_moves_too(self) -> None:
         async def scenario(manager, audio, key):
@@ -926,33 +935,40 @@ class FailedSelectionQueueTests(_AdminCase):
         self.failing.clear()
         await select(model_id)
 
-    def test_a_model_that_loaded_again_keeps_late_jobs_after_the_next_switch(self) -> None:
+    def test_a_late_job_of_a_model_that_is_no_longer_served_never_reloads_it(self) -> None:
         self.whisper_active()
 
         async def scenario(manager, select) -> None:
             await self.fail_then_select(select, COHERE_V2_MODEL_ID)
             # This request read the Cohere key and still prepares a chunk Whisper would cut.
             key = admin._get_local_processing_key()
+            # Whisper takes Cohere's place among the served models: Cohere is unloaded and its jobs move.
             await select(WHISPER_TURBO)
-            results = await manager.submit_job([np.zeros(16000 * 31, dtype=np.float32)], "late", key)
-            self.assertEqual(results[0].model_id, COHERE_V2_MODEL_ID)
+            self.assertNotIn(COHERE_V2_MODEL_ID, admin.loaded_asr_models)
+            with self.assertRaises(ModelFailoverError) as failed:
+                await manager.submit_job([np.zeros(16000 * 31, dtype=np.float32)], "late", key)
+            self.assertIn("no longer served", str(failed.exception))
+            results = await manager.submit_job([np.zeros(16000, dtype=np.float32)], "short", key)
+            self.assertEqual(results[0].model_id, WHISPER_TURBO)
 
         self.run_on_scheduler(scenario)
-        self.assertEqual([key[0] for key in self.served], [COHERE_V2_MODEL_ID])
+        self.assertEqual([key[0] for key in self.served], [WHISPER_TURBO])
 
-    def test_a_failed_selection_leaves_a_queue_of_another_model_alone(self) -> None:
+    def test_a_failed_selection_leaves_a_queue_of_another_served_model_alone(self) -> None:
         profile = {"batch_max_segments": 1}
         self.whisper_active(
             batch_max_segments=1,
+            loaded_models=[{"id": WHISPER_TURBO}, {"id": COHERE_V2_MODEL_ID}],
             model_profiles={model: profile for model in (COHERE_V2_MODEL_ID, PARAKEET_MODEL_ID, WHISPER_TURBO)},
         )
-        gates = [threading.Event(), threading.Event()]
+        admin.loaded_asr_models[COHERE_V2_MODEL_ID] = {"model": object(), "model_identifier": (COHERE_V2_MODEL_ID,)}
+        gate = threading.Event()
 
         def process(audio_batch, processing_key) -> list:
-            number = len(self.served)
+            first = not self.served
             results = self.process(audio_batch, processing_key)
-            if number < len(gates):
-                self.assertTrue(gates[number].wait(timeout=5.0))
+            if first:
+                self.assertTrue(gate.wait(timeout=5.0))
             return results
 
         async def wait_for_served(count) -> None:
@@ -960,20 +976,16 @@ class FailedSelectionQueueTests(_AdminCase):
                 await asyncio.sleep(0.01)
 
         async def scenario(manager, select) -> None:
-            await self.fail_then_select(select, COHERE_V2_MODEL_ID)
             chunks = [np.zeros(16000, dtype=np.float32) for _ in range(4)]
-            job = asyncio.create_task(manager.submit_job(chunks, "old-queue", admin._get_local_processing_key()))
+            cohere_key = admin._get_local_processing_key(COHERE_V2_MODEL_ID)
+            self.assertEqual(cohere_key[0], COHERE_V2_MODEL_ID)
+            job = asyncio.create_task(manager.submit_job(chunks, "cohere-queue", cohere_key))
             await wait_for_served(1)
-            switch = asyncio.create_task(select(WHISPER_TURBO))
-            await asyncio.sleep(0.05)
-            gates[0].set()
-            await switch
-            await wait_for_served(2)
-
+            # Parakeet would take the default's (Whisper's) place and fails: Whisper comes back, Cohere is untouched.
             self.failing.add(PARAKEET_MODEL_ID)
             failing = asyncio.create_task(select(PARAKEET_MODEL_ID))
             await asyncio.sleep(0.05)
-            gates[1].set()
+            gate.set()
             with self.assertRaises(admin.HTTPException):
                 await failing
             results = await job
@@ -982,9 +994,12 @@ class FailedSelectionQueueTests(_AdminCase):
         try:
             self.run_on_scheduler(scenario, process)
         finally:
-            for gate in gates:
-                gate.set()
+            gate.set()
         self.assertEqual([key[0] for key in self.served], [COHERE_V2_MODEL_ID] * 4)
+        self.assertEqual(admin.current_settings["local_model"], WHISPER_TURBO)
+        self.assertEqual(
+            [entry["id"] for entry in admin.current_settings["loaded_models"]], [WHISPER_TURBO, COHERE_V2_MODEL_ID]
+        )
 
     def test_a_failover_only_runs_the_retarget_of_the_model_that_failed(self) -> None:
         async def scenario(manager, select) -> None:
@@ -1017,15 +1032,17 @@ class FailedSelectionQueueTests(_AdminCase):
         self.assertIn(WHISPER_TURBO, manager._failovers)
         self.failing.clear()
         self.assertEqual(self.select(WHISPER_TURBO).status_code, 200)
-        self.assertEqual(manager._failovers, {})
+        # Whisper's retarget is gone; Cohere, no longer served after the switch, has one now.
+        self.assertEqual(list(manager._failovers), [COHERE_V2_MODEL_ID])
 
         self.assertEqual(self.select(COHERE_V2_MODEL_ID).status_code, 200)
+        self.assertEqual(list(manager._failovers), [WHISPER_TURBO])
         self.failing.add(WHISPER_TURBO)
         self.assertEqual(self.select(WHISPER_TURBO).status_code, 500)
         self.assertIn(WHISPER_TURBO, manager._failovers)
         self.failing.clear()
         self.assertEqual(self.client.put("/api/admin/settings", json={"local_model": WHISPER_TURBO}).status_code, 200)
-        self.assertEqual(manager._failovers, {})
+        self.assertEqual(list(manager._failovers), [COHERE_V2_MODEL_ID])
 
     def test_a_save_whose_load_failed_keeps_the_retarget(self) -> None:
         manager = self.app.state.whisper_batch_manager
@@ -1042,7 +1059,8 @@ class FailedSelectionQueueTests(_AdminCase):
         self.client.put("/api/admin/settings", json={"local_model": WHISPER_TURBO})
         self.failing.clear()
         self.assertEqual(self.select(WHISPER_TURBO).status_code, 200)
-        self.assertEqual(manager._failovers, {})
+        # Only Cohere, which Whisper replaced among the served models, keeps a retarget.
+        self.assertEqual(list(manager._failovers), [COHERE_V2_MODEL_ID])
 
     def test_a_batch_on_the_failed_model_clears_its_retarget(self) -> None:
         self.whisper_active()
@@ -1479,7 +1497,7 @@ class RemovedBatchWaitTests(_AdminCase):
 class ClientDiscoveryTests(unittest.TestCase):
     def setUp(self) -> None:
         self.original_settings = admin.current_settings.copy()
-        patcher = mock.patch.dict(admin.local_model_components, {"model": None, "model_identifier": None}, clear=True)
+        patcher = mock.patch.dict(admin.loaded_asr_models, {}, clear=True)
         patcher.start()
         self.addCleanup(patcher.stop)
         self.use_settings()
@@ -1502,12 +1520,14 @@ class ClientDiscoveryTests(unittest.TestCase):
         return response.json()
 
     def test_shape_on_cohere(self) -> None:
-        admin.local_model_components.update({"model": object(), "model_identifier": (COHERE_V2_MODEL_ID, "auto", "", "fp16")})
+        admin.loaded_asr_models[COHERE_V2_MODEL_ID] = {
+            "model": object(), "model_identifier": (COHERE_V2_MODEL_ID, "auto", "", "fp16")
+        }
         body = self.capabilities()
         self.assertEqual(
             set(body),
-            {"schema_version", "service", "model", "language", "modes", "embedding", "diarization", "speaker_turns",
-             "progress"},
+            {"schema_version", "service", "model", "models", "language", "modes", "embedding", "diarization",
+             "speaker_turns", "progress"},
         )
         self.assertEqual((body["schema_version"], body["service"]), ("2.0", "asr"))
         self.assertEqual(
@@ -1519,7 +1539,7 @@ class ClientDiscoveryTests(unittest.TestCase):
         # The detector is the ASR model itself; "loaded" follows the loaded model, not the configured one.
         self.assertEqual(language["detection"], {"enabled": True, "model": COHERE_V2_MODEL_ID, "loaded": False})
         loaded = {"model": object(), "processor": object(), "model_backend": "cohere_transcribe_v2"}
-        with mock.patch.dict(admin.local_model_components, loaded):
+        with mock.patch.dict(admin.loaded_asr_models, {COHERE_V2_MODEL_ID: loaded}):
             self.assertTrue(self.capabilities()["language"]["detection"]["loaded"])
         self.assertEqual(language["options"][:2], ["auto", "de"])
         self.assertEqual(body["modes"], ["embedding", "transcript", "transcript_embedding", "diarization"])
@@ -1547,13 +1567,15 @@ class ClientDiscoveryTests(unittest.TestCase):
                 detection = self.capabilities()["language"]["detection"]
                 self.assertEqual((detection["model"], detection["loaded"]), (None, False))
 
-    def test_language_is_not_applied_on_parakeet_but_options_stay_global(self) -> None:
+    def test_language_is_not_applied_on_parakeet_and_options_are_what_the_served_models_can_do(self) -> None:
         cohere_options = self.capabilities()["language"]["options"]
+        # Cohere Transcribe has no Ukrainian: uk is offered only while a model that can do it is served.
+        self.assertEqual(cohere_options, ["auto", *COHERE_LANGUAGE_CODES])
         self.use_settings(local_model=PARAKEET_MODEL_ID)
         language = self.capabilities()["language"]
         self.assertFalse(language["applied"])
-        self.assertEqual(language["options"], cohere_options)
         self.assertEqual(set(language["options"]), v2.SUPPORTED_LANGUAGE_VALUES)
+        self.assertIn("uk", language["options"])
 
     def test_whisper_auto_stays_auto_and_loaded_is_truthful(self) -> None:
         self.use_settings(local_model=WHISPER_TURBO)
@@ -1595,7 +1617,9 @@ class ClientDiscoveryTests(unittest.TestCase):
         body = response.json()
         self.assertEqual(set(body), {"object", "data"})
         self.assertEqual([entry["id"] for entry in body["data"]], [WHISPER_TURBO, "whisper-1"])
-        self.assertEqual(set(body["data"][0]), {"id", "object", "created", "owned_by"})
+        self.assertEqual(set(body["data"][0]), {"id", "object", "created", "owned_by", "default", "loaded"})
+        self.assertEqual((body["data"][0]["default"], body["data"][0]["loaded"]), (True, False))
+        self.assertEqual(body["data"][1]["alias_of"], WHISPER_TURBO)
 
 
 if __name__ == "__main__":

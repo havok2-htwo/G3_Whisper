@@ -42,8 +42,9 @@ from .genesis_whisper_server_globals import (
     get_effective_transcription_language,
     get_local_model_backend,
     history_lock,
+    configured_model_ids,
     is_local_model_loaded,
-    local_model_components,
+    loaded_asr_models,
     LOCAL_ASR_MODEL_MAP,
     migrate_legacy_model_id,
     SUPPORTED_LANGUAGE_OPTIONS,
@@ -63,7 +64,20 @@ from .genesis_whisper_server_history import (
     get_history_snapshot,
     set_history_audio_enabled,
 )
-from .genesis_whisper_server_local_asr_engine import get_last_local_asr_load_error, load_local_asr_model
+from .genesis_whisper_server_local_asr_engine import (
+    get_last_local_asr_load_error,
+    load_local_asr_model,
+    loaded_model_identifier,
+    unload_local_asr_model,
+)
+from .genesis_whisper_server_models import (
+    load_signature,
+    model_settings,
+    processing_key_for,
+    resolve_model_name,
+    served_model_ids,
+    ModelNotLoadedError,
+)
 from .genesis_whisper_server_gpu import run_blocking_gpu_phase, shared_gpu_lease
 from .genesis_whisper_server_model_manager import (
     delete_model_cache,
@@ -85,8 +99,10 @@ from .genesis_whisper_server_storage import (
     MODEL_SETTINGS_FIELDS,
     MODEL_TUNED_KEYS,
     SERVICE_SETTINGS_FIELDS,
+    LOADED_MODEL_OVERRIDE_KEYS,
     normalize_settings,
     save_settings,
+    with_default_model,
     with_model_profiles,
 )
 from .genesis_whisper_server_segmentation import apply_segmentation_settings
@@ -129,6 +145,7 @@ class AdminSettingsPayload(BaseModel):
     # dia_api_key / language_detection_model / batch_wait_time_ms) are accepted and ignored.
     segmentation_model_path: str | None = None
     speaker_turns_enabled: StrictBool | None = None
+    unknown_model_fallback: StrictBool | None = None
 
 
 class PresetPayload(BaseModel):
@@ -158,6 +175,13 @@ class AdminModelActionPayload(BaseModel):
 
 class AdminModelSelectPayload(BaseModel):
     model_id: str
+
+
+class AdminServedModelsPayload(BaseModel):
+    # [{"id": <catalog id>, <per-model overrides>...}, ...]; checked by normalize_settings.
+    loaded_models: List[Dict[str, Any]]
+    # One of loaded_models; without it the current default stays if it is still served, else the first entry.
+    default_model: str | None = None
 
 
 class LoginPayload(BaseModel):
@@ -247,13 +271,16 @@ def _device_label(label: str, value: str) -> str:
 
 
 def _settings_options() -> Dict[str, List[Dict[str, Any]]]:
-    active_model = _settings_snapshot()["local_model"]
+    snapshot = _settings_snapshot()
+    active_model = snapshot["local_model"]
+    served = set(configured_model_ids(snapshot))
     models = [
         {
             "label": label,
             "value": model_id,
             "backend": get_local_model_backend(model_id),
             "active": model_id == active_model,
+            "served": model_id in served,
             "loaded": is_local_model_loaded(model_id),
         }
         for label, model_id in LOCAL_ASR_MODEL_MAP.items()
@@ -272,14 +299,63 @@ def _settings_options() -> Dict[str, List[Dict[str, Any]]]:
     }
 
 
-def _model_rows(storage_path: str) -> List[Dict[str, Any]]:
-    """Cache status of every model plus what the service does with it right now."""
+def _resident_info(model_id: str) -> Dict[str, Any]:
+    """Device and weight size of a resident model (None when it is not resident or the size is unknown)."""
 
-    active_model = _settings_snapshot()["local_model"]
-    return [
-        {**row, "active": row["id"] == active_model, "loaded": is_local_model_loaded(row["id"])}
-        for row in list_model_statuses(storage_path)
-    ]
+    slot = loaded_asr_models.get(model_id) or {}
+    model = slot.get("model")
+    identifier = slot.get("model_identifier") or ()
+    info: Dict[str, Any] = {"device": None, "weights_mb": None}
+    if model is None:
+        return info
+    info["device"] = identifier[1] if len(identifier) > 1 else None
+    if isinstance(model, torch.nn.Module):
+        try:
+            parameter = next(model.parameters())
+            info["device"] = str(parameter.device)
+            total = sum(p.numel() * p.element_size() for p in model.parameters())
+            total += sum(b.numel() * b.element_size() for b in model.buffers())
+            info["weights_mb"] = round(total / (1024 * 1024), 1)
+        except StopIteration:
+            pass
+    return info
+
+
+def _serving_state(model_id: str, served: bool) -> str | None:
+    """resident / failed / not_loaded for a served model (None for a model that is not served)."""
+
+    if not served:
+        return None
+    if is_local_model_loaded(model_id):
+        return "resident"
+    if get_last_local_asr_load_error(model_id):
+        return "failed"
+    return "not_loaded"
+
+
+def _model_rows(storage_path: str) -> List[Dict[str, Any]]:
+    """Cache status of every catalog model plus what the service does with it right now (the admin needs the full
+    catalog to download and choose; public listings show only the served models)."""
+
+    snapshot = _settings_snapshot()
+    active_model = snapshot["local_model"]
+    served = configured_model_ids(snapshot)
+    rows = []
+    for row in list_model_statuses(storage_path):
+        model_id = row["id"]
+        is_served = model_id in served
+        rows.append(
+            {
+                **row,
+                "active": model_id == active_model,
+                "served": is_served,
+                "loaded": is_local_model_loaded(model_id),
+                "serving_state": _serving_state(model_id, is_served),
+                "load_error": get_last_local_asr_load_error(model_id) if is_served else None,
+                **_resident_info(model_id),
+            }
+        )
+    return rows
 
 
 def _settings_response() -> Dict[str, Any]:
@@ -288,9 +364,16 @@ def _settings_response() -> Dict[str, Any]:
         "settings": settings_snapshot,
         "options": _settings_options(),
         "models": _model_rows(settings_snapshot.get("local_model_cache_path", "")),
-        "loaded_model_identifier": list(local_model_components.get("model_identifier") or []) or None,
+        # The default model's (as before); every resident model's identifier is in loaded_model_identifiers.
+        "loaded_model_identifier": list(loaded_model_identifier(settings_snapshot["local_model"]) or []) or None,
+        "loaded_model_identifiers": {
+            model_id: list(loaded_model_identifier(model_id) or [])
+            for model_id in configured_model_ids(settings_snapshot)
+            if loaded_model_identifier(model_id)
+        },
         "model_fields": {backend: list(fields) for backend, fields in MODEL_SETTINGS_FIELDS.items()},
         "service_fields": list(SERVICE_SETTINGS_FIELDS),
+        "model_override_fields": list(LOADED_MODEL_OVERRIDE_KEYS),
     }
 
 
@@ -306,13 +389,18 @@ def _store_settings(settings: Dict[str, Any]) -> Dict[str, Any]:
 def _restore_selection(previous_settings: Dict[str, Any]) -> Dict[str, Any]:
     """Undo a model selection. Only its own keys, a token saved meanwhile must survive."""
 
-    restored = {key: previous_settings[key] for key in ("local_model", "model_profiles", *MODEL_TUNED_KEYS)}
+    restored = {
+        key: previous_settings[key]
+        for key in ("local_model", "loaded_models", "model_profiles", *MODEL_TUNED_KEYS)
+        if key in previous_settings
+    }
     with settings_lock:
         return _store_settings({**current_settings, **restored})
 
 
-def _fail_over_queued_jobs(request: Request, failed_settings: Dict[str, Any]) -> None:
-    """Hand jobs of a failed selection to the model selected now. Synchronous, see fail_over_model."""
+def _fail_over_queued_jobs(request: Request, failed_settings: Dict[str, Any], *, removed: bool = False) -> None:
+    """Hand jobs of a failed selection (or of a model that is no longer served, ``removed``) to the default model
+    now. Synchronous, see fail_over_model."""
 
     failed_model = failed_settings["local_model"]
     failed_language = failed_settings["transcription_language"]
@@ -326,8 +414,9 @@ def _fail_over_queued_jobs(request: Request, failed_settings: Dict[str, Any]) ->
         if not uses_whole_audio_backend(model_id):
             max_samples = int(WHISPER_MAX_CHUNK_SECONDS * TARGET_SAMPLE_RATE)
             if any(len(segment) > max_samples for segment in segments):
+                reason = "is no longer served" if removed else "could not be loaded"
                 raise ModelFailoverError(
-                    f"Model '{failed_model}' could not be loaded and this audio does not fit '{model_id}' as chunked. "
+                    f"Model '{failed_model}' {reason} and this audio does not fit '{model_id}' as chunked. "
                     "Send the request again."
                 )
         # The failed model's own language goes back with it, a per-request language stays.
@@ -338,12 +427,25 @@ def _fail_over_queued_jobs(request: Request, failed_settings: Dict[str, Any]) ->
 
 
 def _load_model_for_settings(settings_snapshot: Dict[str, Any]) -> bool:
+    """Load settings_snapshot["local_model"] with these (one model's, see model_settings) values. Admin only."""
     model_id = settings_snapshot["local_model"]
     device = settings_snapshot["local_gpu_device"]
     precision = settings_snapshot["local_model_precision"]
     cache_path = settings_snapshot["local_model_cache_path"]
     with shared_gpu_lease():
-        return load_local_asr_model(model_id, device, cache_path, precision)
+        return load_local_asr_model(
+            model_id,
+            device,
+            cache_path,
+            precision,
+            cohere_cuda_graphs=settings_snapshot.get("cohere_cuda_graphs"),
+            admin=True,
+        )
+
+
+def _unload_model(model_id: str) -> bool:
+    with shared_gpu_lease():
+        return unload_local_asr_model(model_id)
 
 
 async def _reload_model(request: Request, settings_snapshot: Dict[str, Any]) -> bool:
@@ -362,7 +464,49 @@ async def _load_model_or_error(request: Request, settings_snapshot: Dict[str, An
             return None
     except Exception as exc:
         return f"{type(exc).__name__}: {exc}"
-    return get_last_local_asr_load_error() or "The model could not be loaded."
+    return (
+        get_last_local_asr_load_error(settings_snapshot["local_model"])
+        or get_last_local_asr_load_error()
+        or "The model could not be loaded."
+    )
+
+
+async def _apply_served_models(
+    request: Request,
+    previous_settings: Dict[str, Any],
+    saved_settings: Dict[str, Any],
+    *,
+    load_missing: bool = False,
+) -> Dict[str, str | None]:
+    """Make the resident models match loaded_models: unload removed ones, then load added ones and reload those whose
+    load values changed (device, precision, cache path, own Cohere CUDA graph switch), and only those.
+
+    Unloading first keeps the old single-model switch within the old VRAM. Queued jobs of a removed model go to
+    the default model. ``load_missing`` also loads served models that are not resident (the admin's explicit
+    apply). Returns {model id: None (loaded) or the load error} for every model it tried to load.
+    """
+
+    previous_ids = configured_model_ids(normalize_settings(previous_settings))
+    new_ids = served_model_ids(saved_settings)
+    # Removed served models plus any resident leftover that is not served (each once).
+    for model_id in dict.fromkeys([*previous_ids, *list(loaded_asr_models)]):
+        if model_id in new_ids:
+            continue
+        if model_id in previous_ids:
+            # Its queued jobs must not reload it (it is no longer served): they move to the default model.
+            _fail_over_queued_jobs(request, model_settings(previous_settings, model_id), removed=True)
+        if model_id in loaded_asr_models or model_id in previous_ids:
+            async with request.app.state.local_gpu_lock:
+                await run_blocking_gpu_phase(_unload_model, model_id)
+
+    results: Dict[str, str | None] = {}
+    for model_id in new_ids:
+        changed = model_id not in previous_ids or load_signature(previous_settings, model_id) != load_signature(
+            saved_settings, model_id
+        )
+        if changed or (load_missing and not is_local_model_loaded(model_id)):
+            results[model_id] = await _load_model_or_error(request, model_settings(saved_settings, model_id))
+    return results
 
 
 def _apply_voice_model_settings() -> Dict[str, bool]:
@@ -406,14 +550,9 @@ async def _reprepare_voice_models(
         print(f"[WARNUNG] ReDimNet/MMS_FA konnten nicht neu vorbereitet werden: {exc}", file=sys.stderr)
 
 
-def _get_local_processing_key() -> tuple[str, str, str, str, str]:
-    with settings_lock:
-        model_id = current_settings["local_model"]
-        device = current_settings["local_gpu_device"]
-        cache_path = current_settings["local_model_cache_path"]
-        language = current_settings.get("transcription_language", "auto")
-        precision = current_settings.get("local_model_precision", "fp16")
-    return model_id, device, cache_path, language, precision
+def _get_local_processing_key(model_id: str | None = None) -> tuple[str, str, str, str, str]:
+    """The processing key of a served model (default: the default model)."""
+    return processing_key_for(model_id)
 
 
 def _effective_model_storage_path(storage_path: str | None = None) -> str:
@@ -422,8 +561,8 @@ def _effective_model_storage_path(storage_path: str | None = None) -> str:
     return str(_settings_snapshot().get("local_model_cache_path", ""))
 
 
-def _get_loaded_model_cuda_index() -> int | None:
-    model = local_model_components.get("model")
+def _get_loaded_model_cuda_index(model_id: str | None = None) -> int | None:
+    model = (loaded_asr_models.get(model_id or _settings_snapshot()["local_model"]) or {}).get("model")
     if model is None:
         return None
     if not isinstance(model, torch.nn.Module):
@@ -471,13 +610,19 @@ def _benchmark_workflow(model_id: str) -> str:
     return "whisper_chunk_queue"
 
 
-async def _run_admin_benchmark(request: Request, audio_data, repeat_count: int) -> Dict[str, Any]:
-    processing_key = _get_local_processing_key()
+async def _run_admin_benchmark(
+    request: Request, audio_data, repeat_count: int, model_id: str | None = None
+) -> Dict[str, Any]:
+    """Benchmark one served model (default: the default model). Only served models: the benchmark never changes
+    loaded_models and never loads a model the server does not serve."""
+    processing_key = _get_local_processing_key(model_id)
     model_id, _, _, configured_language, _ = processing_key
     effective_language = get_effective_transcription_language(model_id, configured_language)
 
     async with request.app.state.local_gpu_lock:
-        model_loaded = await run_blocking_gpu_phase(_load_model_for_settings, _settings_snapshot())
+        model_loaded = await run_blocking_gpu_phase(
+            _load_model_for_settings, model_settings(_settings_snapshot(), model_id)
+        )
     if not model_loaded:
         load_error = get_last_local_asr_load_error()
         detail = "The local ASR model could not be loaded for the benchmark."
@@ -485,7 +630,7 @@ async def _run_admin_benchmark(request: Request, audio_data, repeat_count: int) 
             detail = f"{detail} Cause: {load_error}"
         raise HTTPException(status_code=500, detail=detail)
 
-    cuda_index = _get_loaded_model_cuda_index()
+    cuda_index = _get_loaded_model_cuda_index(model_id)
     _reset_peak_vram_tracking(cuda_index)
     batch_started_at = time.perf_counter()
 
@@ -699,20 +844,33 @@ def create_admin_api(app: FastAPI) -> FastAPI:
             # /v1/audio/transcriptions cannot send a language, so saving it would silently move those clients.
             if expected_local_model is not None and expected_local_model != previous_settings["local_model"]:
                 raise HTTPException(status_code=409, detail=ACTIVE_MODEL_CHANGED)
-            merged_settings = normalize_settings({**previous_settings, **payload_data})
+            merged = {**previous_settings, **payload_data}
+            if "local_model" in payload_data:
+                # A new default that is not served yet takes the old default's place in loaded_models.
+                merged = with_default_model(
+                    {**merged, "local_model": previous_settings["local_model"]},
+                    migrate_legacy_model_id(str(payload_data["local_model"])),
+                )
+            merged_settings = normalize_settings(merged)
             # The previous settings too: when this PUT changes local_model they are what the old model ran with.
             saved_settings = _store_settings(with_model_profiles(merged_settings, previous_settings, merged_settings))
 
         set_history_audio_enabled(saved_settings.get("debug_retain_history_audio", False) is True)
 
-        model_settings_changed = any(
-            previous_settings.get(key) != saved_settings.get(key)
-            for key in ("local_model", "local_gpu_device", "local_model_precision", "local_model_cache_path")
+        # Only the models whose load values changed are (re)loaded; the others keep serving.
+        load_results = await _apply_served_models(request, previous_settings, saved_settings)
+        model_settings_changed = bool(load_results) or set(configured_model_ids(previous_settings)) != set(
+            configured_model_ids(saved_settings)
         )
+        default_model = saved_settings["local_model"]
         model_loaded = None
-        if model_settings_changed:
-            model_loaded = await _reload_model(request, saved_settings)
-        load_error = get_last_local_asr_load_error() if model_loaded is False else None
+        load_error = None
+        if default_model in load_results:
+            load_error = load_results[default_model]
+            model_loaded = load_error is None
+        elif load_results:
+            model_loaded = all(error is None for error in load_results.values())
+            load_error = next((error for error in load_results.values() if error), None)
 
         await _reprepare_voice_models(request, previous_settings, saved_settings)
 
@@ -721,6 +879,7 @@ def create_admin_api(app: FastAPI) -> FastAPI:
             "model_reloaded": model_settings_changed,
             "model_loaded": model_loaded,
             "load_error": load_error,
+            "load_errors": {model_id: error for model_id, error in load_results.items() if error},
             **_settings_response(),
         }
 
@@ -772,6 +931,7 @@ def create_admin_api(app: FastAPI) -> FastAPI:
                     "model_reloaded": False,
                     "model_loaded": True,
                     "load_error": None,
+                    "load_errors": {},
                     **_settings_response(),
                 }
 
@@ -786,7 +946,7 @@ def create_admin_api(app: FastAPI) -> FastAPI:
 
             # The way to retry a failed load. The selection stays, so there is nothing to restore.
             if already_active:
-                load_error = await _load_model_or_error(request, previous_settings)
+                load_error = await _load_model_or_error(request, model_settings(previous_settings, model_id))
                 if load_error:
                     raise HTTPException(status_code=500, detail=f"Model '{model_id}' could not be loaded. Cause: {load_error}")
                 return {
@@ -794,21 +954,23 @@ def create_admin_api(app: FastAPI) -> FastAPI:
                     "model_reloaded": True,
                     "model_loaded": True,
                     "load_error": None,
+                    "load_errors": {},
                     **_settings_response(),
                 }
 
-            selected_settings = {
-                **previous_settings,
-                **model_selection_values(previous_settings, model_id),
-                "local_model": model_id,
-            }
+            selected_settings = with_default_model(
+                {**previous_settings, **model_selection_values(previous_settings, model_id)}, model_id
+            )
             with settings_lock:
                 saved_settings = _store_settings(
                     with_model_profiles(selected_settings, previous_settings, selected_settings)
                 )
 
             try:
-                load_error = await _load_model_or_error(request, saved_settings)
+                load_results = await _apply_served_models(request, previous_settings, saved_settings)
+                load_error = load_results.get(model_id)
+                if model_id not in load_results and not is_local_model_loaded(model_id):
+                    load_error = await _load_model_or_error(request, model_settings(saved_settings, model_id))
             except asyncio.CancelledError:
                 # Nobody is left to report a failure to, so the broken selection must not stay saved.
                 if not is_local_model_loaded(model_id):
@@ -819,7 +981,14 @@ def create_admin_api(app: FastAPI) -> FastAPI:
             if load_error:
                 restored_settings = _restore_selection(previous_settings)
                 _fail_over_queued_jobs(request, saved_settings)
-                restore_error = await _load_model_or_error(request, restored_settings)
+                restore_results = await _apply_served_models(request, saved_settings, restored_settings)
+                restore_error = restore_results.get(restored_settings["local_model"])
+                if restored_settings["local_model"] not in restore_results and not is_local_model_loaded(
+                    restored_settings["local_model"]
+                ):
+                    restore_error = await _load_model_or_error(
+                        request, model_settings(restored_settings, restored_settings["local_model"])
+                    )
                 detail = f"Model '{model_id}' could not be loaded, the previous selection was restored. Cause: {load_error}"
                 if restore_error:
                     detail = f"{detail} Reloading '{restored_settings['local_model']}' failed too: {restore_error}"
@@ -831,6 +1000,79 @@ def create_admin_api(app: FastAPI) -> FastAPI:
                 "model_reloaded": True,
                 "model_loaded": True,
                 "load_error": None,
+                "load_errors": {},
+                **_settings_response(),
+            }
+
+    @app.put("/api/admin/models/served")
+    async def admin_set_served_models(
+        payload: AdminServedModelsPayload,
+        request: Request,
+        _: dict[str, str] = Depends(require_admin),
+    ):
+        """Set loaded_models (+ the default) and apply it: unload removed models, load added ones, reload an entry
+        whose load values changed, retry served models that are not resident. Other models keep serving.
+
+        Only downloaded models can be added (a load would otherwise download while holding the GPU lock). A model
+        that fails to load stays served and is reported (serving_state "failed"); the admin unticks or retries it.
+        """
+
+        entries = [dict(entry) for entry in payload.loaded_models]
+        if not entries:
+            raise HTTPException(status_code=400, detail="At least one model must be loaded.")
+        valid = set(LOCAL_ASR_MODEL_MAP.values())
+        ids: List[str] = []
+        for entry in entries:
+            model_id = migrate_legacy_model_id(str(entry.get("id") or "").strip())
+            if model_id not in valid:
+                raise HTTPException(status_code=400, detail=f"Unsupported model id '{model_id}'.")
+            if model_id in ids:
+                raise HTTPException(status_code=400, detail=f"Model '{model_id}' is listed twice.")
+            unknown = sorted(set(entry) - {"id", *LOADED_MODEL_OVERRIDE_KEYS})
+            if unknown:
+                raise HTTPException(
+                    status_code=400, detail=f"Unknown per-model settings for '{model_id}': {', '.join(unknown)}."
+                )
+            entry["id"] = model_id
+            ids.append(model_id)
+        default_model = migrate_legacy_model_id(str(payload.default_model or "").strip()) or None
+        if default_model is not None and default_model not in ids:
+            raise HTTPException(status_code=400, detail=f"The default model '{default_model}' is not loaded.")
+        if model_select_lock.locked():
+            raise HTTPException(status_code=409, detail="A model selection is still running.")
+
+        async with model_select_lock:
+            previous_settings = _settings_snapshot()
+            previous_ids = configured_model_ids(previous_settings)
+            rows = {row["id"]: row["status"] for row in list_model_statuses(previous_settings["local_model_cache_path"])}
+            for model_id in ids:
+                if model_id not in previous_ids and rows.get(model_id, "missing") != "ready":
+                    raise HTTPException(
+                        status_code=409,
+                        detail=f"Model '{model_id}' is not downloaded (status: {rows.get(model_id, 'missing')}). "
+                        "Download it first.",
+                    )
+            if default_model is None:
+                default_model = previous_settings["local_model"] if previous_settings["local_model"] in ids else ids[0]
+
+            updated = {**previous_settings, "loaded_models": entries}
+            if default_model != previous_settings["local_model"]:
+                # A new default is a model selection: its tuned values move to the top level, the old ones to the
+                # old default's profile (the settings form edits the default model).
+                updated = {**updated, **model_selection_values(previous_settings, default_model)}
+            updated["local_model"] = default_model
+            normalized = normalize_settings(updated)
+            with settings_lock:
+                saved_settings = _store_settings(with_model_profiles(normalized, previous_settings, normalized))
+
+            load_results = await _apply_served_models(request, previous_settings, saved_settings, load_missing=True)
+            await _reprepare_voice_models(request, previous_settings, saved_settings)
+            return {
+                "ok": True,
+                "model_reloaded": bool(load_results) or set(previous_ids) != set(ids),
+                "model_loaded": all(error is None for error in load_results.values()) if load_results else None,
+                "load_error": next((error for error in load_results.values() if error), None),
+                "load_errors": {model_id: error for model_id, error in load_results.items() if error},
                 **_settings_response(),
             }
 
@@ -859,6 +1101,11 @@ def create_admin_api(app: FastAPI) -> FastAPI:
             raise HTTPException(
                 status_code=409,
                 detail=f"Model '{payload.model_id}' is the active model. Select another model before deleting it.",
+            )
+        if payload.model_id in configured_model_ids(settings_snapshot):
+            raise HTTPException(
+                status_code=409,
+                detail=f"Model '{payload.model_id}' is served (Loaded). Untick it before deleting it.",
             )
         # No migrate_legacy_model_id here: a request to delete the removed model must not delete its successor.
         try:
@@ -1009,10 +1256,15 @@ def create_admin_api(app: FastAPI) -> FastAPI:
         request: Request,
         file: UploadFile = File(..., description="Audio or video file for the benchmark."),
         repeat_count: int = Form(1),
+        model_id: str | None = Form(None),
         _: dict[str, str] = Depends(require_admin),
     ):
         if repeat_count < 1 or repeat_count > 64:
             raise HTTPException(status_code=400, detail="Repeats must be between 1 and 64.")
+        try:
+            benchmark_model = resolve_model_name(model_id, _settings_snapshot()) if model_id else None
+        except ModelNotLoadedError as exc:
+            raise HTTPException(status_code=409, detail=f"{exc}. Benchmarks run on served models only.") from exc
 
         filename = file.filename or "benchmark-audio"
         try:
@@ -1022,7 +1274,7 @@ def create_admin_api(app: FastAPI) -> FastAPI:
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"Could not process the audio file: {exc}") from exc
 
-        benchmark_result = await _run_admin_benchmark(request, audio_data, repeat_count)
+        benchmark_result = await _run_admin_benchmark(request, audio_data, repeat_count, benchmark_model)
         benchmark_result["file_name"] = filename
         return benchmark_result
 

@@ -33,7 +33,7 @@ from backend.genesis_whisper_server_globals import (
     get_effective_transcription_language,
     get_local_model_backend,
     language_detection_applies,
-    local_model_components,
+    loaded_asr_models,
     migrate_legacy_model_id,
     uses_cohere_v2_backend,
     uses_language_detection_backend,
@@ -213,8 +213,10 @@ class EngineBatchTests(unittest.TestCase):
         model = _FakeModel()
         components = {"model": model, "processor": processor, "model_backend": "cohere_transcribe_v2",
                       "model_identifier": (COHERE_V2_MODEL_ID, "cpu", "", "bf16")}
-        with mock.patch.dict(local_model_components, components):
-            texts = engine.transcribe_local_asr_batch(audio, language=language, batch_size=batch_size)
+        with mock.patch.dict(loaded_asr_models, {COHERE_V2_MODEL_ID: components}, clear=True):
+            texts = engine.transcribe_local_asr_batch(
+                audio, language=language, batch_size=batch_size, model_id=COHERE_V2_MODEL_ID
+            )
         return texts, processor, model
 
     def test_auto_prompts_unklang_and_texts_keep_their_order(self) -> None:
@@ -280,9 +282,10 @@ class _NativeLidCase(unittest.TestCase):
         self.model = _FakeModel(preferred=preferred)
         self.processor = _FakeProcessor()
         patcher = mock.patch.dict(
-            local_model_components,
-            {"model": self.model, "processor": self.processor, "model_backend": "cohere_transcribe_v2",
-             "model_identifier": (COHERE_V2_MODEL_ID, "cpu", "", "bf16")},
+            loaded_asr_models,
+            {COHERE_V2_MODEL_ID: {"model": self.model, "processor": self.processor, "model_backend": "cohere_transcribe_v2",
+             "model_identifier": (COHERE_V2_MODEL_ID, "cpu", "", "bf16")}},
+            clear=True,
         )
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -341,7 +344,7 @@ class NativeDetectionTests(_NativeLidCase):
     def test_another_loaded_asr_model_is_no_detector(self) -> None:
         loaded = {"model": object(), "processor": object(), "model_backend": "whisper",
                   "model_identifier": ("openai/whisper-large-v3-turbo", "cpu", "", "fp16")}
-        with mock.patch.dict(local_model_components, loaded):
+        with mock.patch.dict(loaded_asr_models, {"openai/whisper-large-v3-turbo": loaded}, clear=True):
             with self.assertRaises(lid.LanguageDetectionUnavailable):
                 lid.detect_languages([np.zeros(16000, dtype=np.float32)])
             self.assertFalse(lid.load_lid_model())
@@ -483,8 +486,7 @@ class GraphBucketTests(unittest.TestCase):
         audio = [np.zeros(16000, dtype=np.float32)]
         for result in (None, RuntimeError("boom")):
             graphs = _Graphs(result)
-            with mock.patch.object(engine, "_COHERE_V2_GRAPHS", graphs):
-                engine._transcribe_cohere_v2_batch(processor, model, audio, language="auto", batch_size=16)
+            engine._transcribe_cohere_v2_batch(processor, model, audio, language="auto", batch_size=16, graphs=graphs)
             self.assertEqual(graphs.calls, 1)
         self.assertEqual(model.generate_calls, 2)
 
@@ -504,14 +506,20 @@ class CudaGraphSettingTests(unittest.TestCase):
             current_settings["cohere_cuda_graphs"] = False
             self.assertFalse(engine._cohere_cuda_graphs_enabled())
 
+    def test_a_models_own_override_wins_over_the_setting(self) -> None:
+        with mock.patch.dict(current_settings, {"cohere_cuda_graphs": False}, clear=True):
+            self.assertTrue(engine._cohere_cuda_graphs_enabled(True))
+            current_settings["cohere_cuda_graphs"] = True
+            self.assertFalse(engine._cohere_cuda_graphs_enabled(False))
+
 
 class EngineGraphInstallTests(unittest.TestCase):
     """The engine's glue around the 2.0 graphs; the graphs themselves are faked (no CUDA here)."""
 
     def setUp(self) -> None:
-        graphs = mock.patch.object(engine, "_COHERE_V2_GRAPHS", None)
-        graphs.start()
-        self.addCleanup(graphs.stop)
+        slots = mock.patch.dict(loaded_asr_models, {}, clear=True)
+        slots.start()
+        self.addCleanup(slots.stop)
         settings = mock.patch.dict(current_settings, {"cohere_cuda_graphs": True}, clear=True)
         settings.start()
         self.addCleanup(settings.stop)
@@ -521,50 +529,78 @@ class EngineGraphInstallTests(unittest.TestCase):
 
     def test_cpu_model_gets_no_graphs(self) -> None:
         with mock.patch.object(engine, "install_cohere_v2_graphs") as install:
-            engine._install_cohere_v2_graphs(_FakeModel(), _FakeProcessor())
+            handle = engine._install_cohere_v2_graphs(_FakeModel(), _FakeProcessor())
         install.assert_not_called()
-        self.assertIsNone(engine._COHERE_V2_GRAPHS)
+        self.assertIsNone(handle)
         self.assertIsNone(engine.get_cohere_v2_graph_stats())
 
     def test_disabled_setting_installs_nothing(self) -> None:
         current_settings["cohere_cuda_graphs"] = False
         with self.cuda_device, mock.patch.object(engine, "install_cohere_v2_graphs") as install:
-            engine._install_cohere_v2_graphs(_FakeModel(), _FakeProcessor())
+            handle = engine._install_cohere_v2_graphs(_FakeModel(), _FakeProcessor())
         install.assert_not_called()
-        self.assertIsNone(engine._COHERE_V2_GRAPHS)
+        self.assertIsNone(handle)
+
+    def test_a_models_own_switch_decides_over_the_setting(self) -> None:
+        current_settings["cohere_cuda_graphs"] = True
+        with self.cuda_device, mock.patch.object(engine, "install_cohere_v2_graphs") as install:
+            self.assertIsNone(engine._install_cohere_v2_graphs(_FakeModel(), _FakeProcessor(), False))
+        install.assert_not_called()
 
     def test_successful_install_keeps_the_handle_and_reports_its_stats(self) -> None:
         model, processor = _FakeModel(), _FakeProcessor()
         handle = SimpleNamespace(model=model, stats={"graphs": 12, "graph_memory_mb": 1200.0, "replays": 0})
         with self.cuda_device, mock.patch.object(engine, "install_cohere_v2_graphs", return_value=handle) as install:
-            engine._install_cohere_v2_graphs(model, processor)
+            installed = engine._install_cohere_v2_graphs(model, processor)
         install.assert_called_once_with(model, processor, mock.ANY)
-        self.assertIs(engine._COHERE_V2_GRAPHS, handle)
+        self.assertIs(installed, handle)
+        loaded_asr_models[COHERE_V2_MODEL_ID] = {"model": model, "cohere_graphs": installed}
+        self.assertEqual(engine.get_cohere_v2_graph_stats(COHERE_V2_MODEL_ID), handle.stats)
         self.assertEqual(engine.get_cohere_v2_graph_stats(), handle.stats)
 
     def test_failed_install_leaves_eager_generate(self) -> None:
         with self.cuda_device, mock.patch.object(
             engine, "install_cohere_v2_graphs", return_value=None
         ), mock.patch.object(engine.torch.cuda, "empty_cache") as empty_cache:
-            engine._install_cohere_v2_graphs(_FakeModel(), _FakeProcessor())
-        self.assertIsNone(engine._COHERE_V2_GRAPHS)
+            handle = engine._install_cohere_v2_graphs(_FakeModel(), _FakeProcessor())
+        self.assertIsNone(handle)
         empty_cache.assert_called_once()
 
     def test_cleanup_uninstalls_graphs_before_emptying_the_cache(self) -> None:
         # Their private graph pools stay reserved when empty_cache runs while the graphs still exist.
         events: list[str] = []
-        engine._COHERE_V2_GRAPHS = SimpleNamespace(stats={})
-        loaded = {"model": object(), "processor": object()}
-        with mock.patch.dict(local_model_components, loaded), mock.patch.object(
-            engine, "uninstall_cohere_v2_graphs", side_effect=lambda: events.append("uninstall")
+        graphs = SimpleNamespace(stats={})
+        loaded_asr_models[COHERE_V2_MODEL_ID] = {"model": object(), "processor": object(), "cohere_graphs": graphs}
+        with mock.patch.object(
+            engine, "uninstall_cohere_v2_graphs", side_effect=lambda handle: events.append(("uninstall", handle))
         ), mock.patch.object(engine.torch.cuda, "is_available", return_value=True), mock.patch.object(
             engine.torch.cuda, "synchronize"
         ), mock.patch.object(
             engine.torch.cuda, "empty_cache", side_effect=lambda: events.append("empty_cache")
         ), mock.patch.object(engine, "DYNAMO_AVAILABLE", False):
-            engine._cleanup_previous_model()
-        self.assertEqual(events, ["uninstall", "empty_cache"])
-        self.assertIsNone(engine._COHERE_V2_GRAPHS)
+            self.assertTrue(engine._unload_slot(COHERE_V2_MODEL_ID))
+        self.assertEqual(events, [("uninstall", graphs), "empty_cache"])
+        self.assertNotIn(COHERE_V2_MODEL_ID, loaded_asr_models)
+
+    def test_unloading_one_model_leaves_the_other_and_its_graphs_alone(self) -> None:
+        # Two resident models: unloading one must neither release the other's graphs nor reset torch.compile.
+        cohere_graphs = SimpleNamespace(stats={"graphs": 3})
+        whisper = {"model": object(), "processor": object(), "model_backend": "whisper", "cohere_graphs": None}
+        loaded_asr_models[COHERE_V2_MODEL_ID] = {"model": object(), "processor": object(), "cohere_graphs": cohere_graphs}
+        loaded_asr_models["openai/whisper-large-v3-turbo"] = whisper
+        dynamo = mock.Mock()
+        with mock.patch.object(engine, "uninstall_cohere_v2_graphs") as uninstall, mock.patch.object(
+            engine.torch.cuda, "is_available", return_value=False
+        ), mock.patch.object(engine, "DYNAMO_AVAILABLE", True), mock.patch.object(engine, "dynamo", dynamo, create=True):
+            self.assertTrue(engine.unload_local_asr_model("openai/whisper-large-v3-turbo"))
+            uninstall.assert_not_called()
+            dynamo.reset.assert_not_called()
+            self.assertIs(loaded_asr_models[COHERE_V2_MODEL_ID]["cohere_graphs"], cohere_graphs)
+            # The last resident model goes: now torch.compile's global cache may be reset.
+            self.assertTrue(engine.unload_local_asr_model(COHERE_V2_MODEL_ID))
+            uninstall.assert_called_once_with(cohere_graphs)
+            dynamo.reset.assert_called_once()
+        self.assertEqual(loaded_asr_models, {})
 
 
 class LegacyModelLoadTests(unittest.TestCase):
@@ -573,12 +609,62 @@ class LegacyModelLoadTests(unittest.TestCase):
         loaded = {"model": object(), "processor": object(), "model_backend": "cohere_transcribe_v2",
                   "model_identifier": (COHERE_V2_MODEL_ID, "cpu", "", "bf16")}
         stderr = io.StringIO()
-        with mock.patch.dict(local_model_components, loaded), mock.patch.object(
-            engine, "_cleanup_previous_model", side_effect=AssertionError("must count as already loaded")
+        with mock.patch.dict(loaded_asr_models, {COHERE_V2_MODEL_ID: loaded}, clear=True), mock.patch.dict(
+            current_settings, {"local_model": COHERE_V2_MODEL_ID}, clear=True
+        ), mock.patch.object(
+            engine, "_unload_slot", side_effect=AssertionError("must count as already loaded")
         ), contextlib.redirect_stderr(stderr):
             self.assertTrue(engine.load_local_asr_model(LEGACY_COHERE_MODEL_ID, "cpu", "", "bf16"))
         self.assertIn(LEGACY_COHERE_MODEL_ID, stderr.getvalue())
         self.assertIn(COHERE_V2_MODEL_ID, stderr.getvalue())
+
+
+class LoadDefenceTests(unittest.TestCase):
+    """The lowest load function refuses a model the admin did not configure (loaded_models)."""
+
+    def test_an_unconfigured_model_is_never_loaded_by_a_public_path(self) -> None:
+        settings = {"local_model": COHERE_V2_MODEL_ID, "loaded_models": [{"id": COHERE_V2_MODEL_ID}]}
+        with mock.patch.dict(current_settings, settings, clear=True), mock.patch.dict(
+            loaded_asr_models, {}, clear=True
+        ), mock.patch.object(engine, "_unload_slot", side_effect=AssertionError("nothing may be touched")), mock.patch.object(
+            engine, "_prepare_model_loading_options", side_effect=AssertionError("nothing may be loaded")
+        ), contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(engine.ModelNotConfiguredError):
+                engine.load_local_asr_model("openai/whisper-large-v3-turbo", "cpu", "", "fp16")
+        self.assertEqual(loaded_asr_models, {})
+
+    def test_an_admin_load_of_a_model_about_to_be_served_passes_the_check(self) -> None:
+        settings = {"local_model": COHERE_V2_MODEL_ID, "loaded_models": [{"id": COHERE_V2_MODEL_ID}]}
+        with mock.patch.dict(current_settings, settings, clear=True), mock.patch.dict(
+            loaded_asr_models, {}, clear=True
+        ), mock.patch.object(
+            engine, "_prepare_model_loading_options", side_effect=RuntimeError("reached the loader")
+        ), contextlib.redirect_stderr(io.StringIO()):
+            self.assertFalse(engine.load_local_asr_model("openai/whisper-large-v3-turbo", "cpu", "", "fp16", admin=True))
+            self.assertIn("reached the loader", engine.get_last_local_asr_load_error("openai/whisper-large-v3-turbo"))
+
+    def test_loading_a_second_model_keeps_the_first_resident(self) -> None:
+        first = {"model": object(), "processor": object(), "model_backend": "cohere_transcribe_v2",
+                 "model_identifier": (COHERE_V2_MODEL_ID, "cpu", "", "bf16"), "cohere_graphs": None}
+        settings = {
+            "local_model": COHERE_V2_MODEL_ID,
+            "loaded_models": [{"id": COHERE_V2_MODEL_ID}, {"id": "openai/whisper-tiny"}],
+        }
+        fake_model = mock.MagicMock()
+        fake_model.parameters.return_value = iter([torch.zeros(1)])
+        with mock.patch.dict(current_settings, settings, clear=True), mock.patch.dict(
+            loaded_asr_models, {COHERE_V2_MODEL_ID: first}, clear=True
+        ), mock.patch.object(engine, "WhisperProcessor") as processor_cls, mock.patch.object(
+            engine, "WhisperForConditionalGeneration"
+        ) as model_cls, mock.patch.object(engine, "_get_model_device_and_dtype", return_value=(torch.device("cpu"), torch.float32)), contextlib.redirect_stderr(io.StringIO()):
+            model_cls.from_pretrained.return_value = fake_model
+            self.assertTrue(engine.load_local_asr_model("openai/whisper-tiny", "cpu", "", "fp32"))
+            self.assertIs(loaded_asr_models[COHERE_V2_MODEL_ID], first)
+            self.assertIs(loaded_asr_models["openai/whisper-tiny"]["model"], fake_model)
+            self.assertEqual(
+                loaded_asr_models["openai/whisper-tiny"]["model_identifier"], ("openai/whisper-tiny", "cpu", "", "fp32")
+            )
+            processor_cls.from_pretrained.assert_called_once()
 
 
 if __name__ == "__main__":

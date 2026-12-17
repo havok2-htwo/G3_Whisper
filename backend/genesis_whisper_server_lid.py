@@ -35,7 +35,7 @@ from .genesis_whisper_server_globals import (
     COHERE_LANGUAGE_CODES,
     COHERE_V2_MODEL_ID,
     current_settings,
-    local_model_components,
+    loaded_asr_models,
     settings_lock,
     uses_cohere_v2_backend,
 )
@@ -139,7 +139,11 @@ _lid_failure: Dict[str, Any] = {"error": None}
 
 
 def native_detection_configured() -> bool:
-    """Whether the configured ASR model is Cohere 2.0, the only model whose languages are detected."""
+    """Whether the default ASR model is Cohere 2.0 (/v2/capabilities language.detection describes the default model).
+
+    Detection itself runs per request whenever its model is Cohere 2.0 (language_detection_applies) and uses the
+    resident Cohere slot, also when a request names Cohere while another model is the default.
+    """
 
     with settings_lock:
         return uses_cohere_v2_backend(str(current_settings.get("local_model") or ""))
@@ -152,15 +156,15 @@ def configured_lid_model() -> str:
 
 
 def _native_asr_components() -> Optional[tuple[Any, Any]]:
-    """(model, processor) of the loaded Cohere 2.0 ASR model, or None while another model (or none) is loaded."""
+    """(model, processor) of the resident Cohere 2.0 ASR model, or None while it is not resident."""
 
-    components = local_model_components
-    if components.get("model_backend") != "cohere_transcribe_v2":
-        return None
-    model, processor = components.get("model"), components.get("processor")
-    if model is None or processor is None:
-        return None
-    return model, processor
+    for components in list(loaded_asr_models.values()):
+        if components.get("model_backend") != "cohere_transcribe_v2":
+            continue
+        model, processor = components.get("model"), components.get("processor")
+        if model is not None and processor is not None:
+            return model, processor
+    return None
 
 
 def _native_token_ids(processor: Any) -> list[int]:

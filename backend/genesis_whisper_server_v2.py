@@ -80,7 +80,20 @@ from .genesis_whisper_server_gpu import (
     run_sliced_gpu_phase,
     set_gpu_class,
 )
-from .genesis_whisper_server_local_asr_engine import get_last_local_asr_load_error, load_local_asr_model
+from .genesis_whisper_server_models import (
+    ModelNotLoadedError,
+    UnsupportedLanguageError,
+    bind_request_model,
+    current_request_model,
+    default_model_id,
+    model_settings,
+    processing_key_for,
+    route_request,
+    default_model_languages,
+    served_models,
+    settings_snapshot as served_settings_snapshot,
+    unbind_request_model,
+)
 from .genesis_whisper_server_repetition import (
     REPETITION_FILTER_HEADER,
     filter_repeated_patterns,
@@ -171,14 +184,8 @@ class _BoundedV2MultipartParser(MultiPartParser):
 
 
 def _processing_key() -> tuple[str, str, str, str, str]:
-    with settings_lock:
-        return (
-            str(current_settings["local_model"]),
-            str(current_settings["local_gpu_device"]),
-            str(current_settings["local_model_cache_path"]),
-            str(current_settings.get("transcription_language", "auto")),
-            str(current_settings.get("local_model_precision", "fp16")),
-        )
+    """The key of the model this request was routed to (route_request; the default model outside a request)."""
+    return processing_key_for(current_request_model())
 
 
 def _validate_object_keys(value: Mapping[str, Any], allowed: set[str], path: str) -> None:
@@ -203,12 +210,21 @@ def _parse_request_json(raw_value: str | None) -> dict[str, Any]:
         raise V2ApiError(400, "INVALID_JSON", "Multipart-Feld 'request' enthaelt kein gueltiges JSON.") from exc
     if not isinstance(payload, dict):
         raise V2ApiError(422, "INVALID_REQUEST", "Request-JSON muss ein Objekt sein.")
-    _validate_object_keys(payload, {"schema_version", "mode", "diarization", "language", "speaker_turns"}, "request")
+    _validate_object_keys(
+        payload, {"schema_version", "mode", "diarization", "language", "speaker_turns", "model"}, "request"
+    )
     if payload.get("schema_version") != V2_SCHEMA_VERSION:
         raise V2ApiError(422, "INVALID_REQUEST", "schema_version muss '2.0' sein.")
     mode = str(payload.get("mode") or "").strip()
     if mode not in V2_MODES:
         raise V2ApiError(422, "INVALID_REQUEST", f"Unbekannter Modus '{mode}'.")
+
+    # Optional: one of the models this server serves (GET /v2/capabilities models[].id); without it the default model
+    # runs (route_request). Which models are served is never the client's choice.
+    model_value = payload.get("model")
+    if model_value is not None and (not isinstance(model_value, str) or not model_value.strip()):
+        raise V2ApiError(422, "INVALID_REQUEST", "model muss ein nicht-leerer String sein.", details={"field": "request.model"})
+    requested_model = model_value.strip() if isinstance(model_value, str) else None
 
     language_value = payload.get("language")
     normalized_language: str | None = None
@@ -247,7 +263,13 @@ def _parse_request_json(raw_value: str | None) -> dict[str, Any]:
     if mode != "diarization":
         if diarization is not None:
             raise V2ApiError(422, "INVALID_REQUEST", "diarization ist nur im Modus 'diarization' erlaubt.")
-        parsed_request: dict[str, Any] = {"schema_version": V2_SCHEMA_VERSION, "mode": mode, "language": normalized_language}
+        parsed_request: dict[str, Any] = {
+            "schema_version": V2_SCHEMA_VERSION,
+            "mode": mode,
+            "language": normalized_language,
+        }
+        if requested_model is not None:
+            parsed_request["model"] = requested_model
         if known_section_speakers is not None:
             parsed_request["speaker_turns"] = {"known_speakers": known_section_speakers}
         return parsed_request
@@ -309,6 +331,7 @@ def _parse_request_json(raw_value: str | None) -> dict[str, Any]:
         "schema_version": V2_SCHEMA_VERSION,
         "mode": mode,
         "language": normalized_language,
+        **({"model": requested_model} if requested_model is not None else {}),
         "diarization": {
             "expected_speakers": expected,
             "known_speakers": known,
@@ -438,15 +461,26 @@ def _authorize_v2_request(request: Request) -> str | None:
     return authorize_api_key(request)
 
 
-def _ensure_asr_model(processing_key: tuple[str, str, str, str, str]) -> None:
-    model_id, device, cache_path, _, precision = processing_key
-    if load_local_asr_model(model_id, device, cache_path, precision):
-        return
-    detail = "The local ASR model could not be loaded."
-    load_error = get_last_local_asr_load_error()
-    if load_error:
-        detail = f"{detail} Cause: {load_error}"
-    raise RuntimeError(detail)
+def _route_request_model(parsed: Mapping[str, Any]) -> str | None:
+    """The served model of this request (route_request), or None for the embedding mode without a model.
+
+    MODEL_NOT_LOADED for a model the server does not serve, INVALID_REQUEST for an explicit language the chosen model
+    (named, else the default) cannot do. Nothing is loaded here.
+    """
+
+    if parsed.get("mode") == "embedding" and not parsed.get("model"):
+        return None
+    try:
+        return route_request(parsed.get("model"), parsed.get("language"))
+    except ModelNotLoadedError as exc:
+        raise V2ApiError(
+            422,
+            "MODEL_NOT_LOADED",
+            str(exc),
+            details={"field": "request.model", "loaded_models": exc.loaded},
+        ) from exc
+    except UnsupportedLanguageError as exc:
+        raise V2ApiError(422, "INVALID_REQUEST", str(exc), details={"field": "request.language"}) from exc
 
 
 def _request_processing_key(language_override: str | None) -> tuple[str, str, str, str, str]:
@@ -544,9 +578,9 @@ def _language_settings(language_override: str | None) -> tuple[str, str]:
     without these keys never fails here before the ASR path itself has run.
     """
 
-    with settings_lock:
-        model_id = str(current_settings.get("local_model") or "")
-        configured = str(current_settings.get("transcription_language", "auto") or "auto")
+    settings = served_settings_snapshot()
+    model_id = current_request_model() or default_model_id(settings)
+    configured = str(model_settings(settings, model_id).get("transcription_language", "auto") or "auto")
     return model_id, (language_override or configured).strip().lower()
 
 
@@ -1635,12 +1669,16 @@ def create_v2_capabilities_api(app: FastAPI) -> FastAPI:
         return {
             "schema_version": V2_SCHEMA_VERSION,
             "service": "asr",
+            # The default model (every request without request.model), as before.
             "model": {
                 "id": model_id,
                 "label": get_local_model_label(model_id),
                 "backend": get_local_model_backend(model_id),
                 "loaded": is_local_model_loaded(model_id),
             },
+            # Every model this server serves, default first (default: true). A request may name one in request.model;
+            # languages = the explicit languages that model can transcribe.
+            "models": served_models(settings_snapshot),
             "language": {
                 "configured": configured_language,
                 "effective": get_effective_transcription_language(model_id, configured_language),
@@ -1651,9 +1689,9 @@ def create_v2_capabilities_api(app: FastAPI) -> FastAPI:
                     "model": detection["model"],
                     "loaded": detection["loaded"],
                 },
-                # The list a request is validated against. It stays global, per-model lists would turn requests
-                # that work today into 422.
-                "options": list(SUPPORTED_LANGUAGE_OPTIONS.values()),
+                # The languages a request without request.model may send: "auto" plus the default model's languages
+                # (Cohere Transcribe has no uk). Per-model lists are in models[].languages.
+                "options": ["auto", *default_model_languages(settings_snapshot)],
             },
             "modes": list(V2_MODES),
             "embedding": {"id": embedding_model_metadata()["id"]},
@@ -1702,6 +1740,7 @@ def create_v2_api(app: FastAPI) -> FastAPI:
         progress_token = None
         gpu_class_token = None
         progress_status = "failed"
+        request_model_token = None
         try:
             try:
                 api_key_id = _authorize_v2_request(http_request)
@@ -1716,6 +1755,8 @@ def create_v2_api(app: FastAPI) -> FastAPI:
             form_data, file, request_json = await _parse_multipart_parts(http_request)
             parsed = _parse_request_json(request_json)
             mode = parsed["mode"]
+            # Every ASR job of this request (also in its tasks and threads) runs on this served model.
+            request_model_token = bind_request_model(_route_request_model(parsed))
             if progress_entry is not None:
                 progress.registry.set_mode(progress_entry, mode)
                 progress.enter_phase("decode")
@@ -1924,6 +1965,8 @@ def create_v2_api(app: FastAPI) -> FastAPI:
                 request_started=request_started,
             )
         finally:
+            if request_model_token is not None:
+                unbind_request_model(request_model_token)
             if progress_entry is not None:
                 progress.registry.finish(progress_entry, progress_status)
             if gpu_class_token is not None:

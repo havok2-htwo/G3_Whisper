@@ -22,9 +22,10 @@ from .genesis_whisper_server_cohere_v2_graphs import install_cohere_v2_graphs, u
 from .genesis_whisper_server_globals import (
     COHERE_LANGUAGE_CODES,
     PARAKEET_ONNX_MODEL_NAME,
+    configured_model_ids,
     current_settings,
     get_local_model_backend,
-    local_model_components,
+    loaded_asr_models,
     migrate_legacy_model_id,
     model_load_lock,
     resolve_local_model_cache_path,
@@ -48,8 +49,8 @@ COHERE_V2_MAX_CHUNK_SECONDS = 35.0
 COHERE_V2_DOWNLOAD_IGNORE = ["assets/*", "tests/*", "fp8_scales.safetensors", "*.md", ".gitattributes"]
 PARAKEET_SAMPLE_RATE = 16000
 LAST_LOCAL_ASR_LOAD_ERROR: Optional[str] = None
-# Cohere 2.0: the recorded decoder-step and encoder CUDA graphs (genesis_whisper_server_cohere_v2_graphs).
-_COHERE_V2_GRAPHS: Optional[Any] = None
+# The last load error per model id (admin model page: why a served model is not ready).
+LOCAL_ASR_LOAD_ERRORS: Dict[str, str] = {}
 
 
 def _normalize_model_precision(model_precision: str) -> str:
@@ -357,22 +358,30 @@ def _prepare_model_loading_options(device_selection: str, model_precision: str) 
     return use_gpu, target_device, torch_dtype, attn_implementation
 
 
-def _release_cohere_v2_graphs() -> None:
-    """Drop the Cohere 2.0 graphs; must run before ``empty_cache``, else their private graph pools stay reserved."""
+def _release_cohere_v2_graphs(slot: Optional[Dict[str, Any]]) -> None:
+    """Drop the Cohere 2.0 graphs of one slot only; must run before ``empty_cache``, else their private graph pools
+    stay reserved. The graphs of another resident model are never touched."""
 
-    global _COHERE_V2_GRAPHS
-    if _COHERE_V2_GRAPHS is not None:
-        _COHERE_V2_GRAPHS = None
-        uninstall_cohere_v2_graphs()
+    graphs = slot.get("cohere_graphs") if slot else None
+    if graphs is not None:
+        slot["cohere_graphs"] = None
+        uninstall_cohere_v2_graphs(graphs)
 
 
-def get_cohere_v2_graph_stats() -> Optional[Dict[str, Any]]:
-    if _COHERE_V2_GRAPHS is not None:
-        return dict(_COHERE_V2_GRAPHS.stats)
+def get_cohere_v2_graph_stats(model_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    """Stats of the recorded graphs of model_id (without one: of the first resident model that has graphs)."""
+    slots = [loaded_asr_models.get(model_id) or {}] if model_id else list(loaded_asr_models.values())
+    for slot in slots:
+        graphs = slot.get("cohere_graphs")
+        if graphs is not None:
+            return dict(graphs.stats)
     return None
 
 
-def _cohere_cuda_graphs_enabled() -> bool:
+def _cohere_cuda_graphs_enabled(override: Optional[bool] = None) -> bool:
+    """The model's own cohere_cuda_graphs override when it has one, else the service-wide setting."""
+    if override is not None:
+        return override is not False
     with settings_lock:
         return current_settings.get("cohere_cuda_graphs", True) is not False
 
@@ -390,65 +399,86 @@ def _cohere_v2_language_token_ids(processor) -> Optional[List[int]]:
     return [int(token) for token in token_ids]
 
 
-def _install_cohere_v2_graphs(model, processor) -> None:
-    """Record Cohere 2.0's decoding graphs at load, on the GPU executor thread that later replays them."""
+def _install_cohere_v2_graphs(model, processor, enabled: Optional[bool] = None) -> Optional[Any]:
+    """Record Cohere 2.0's decoding graphs at load, on the GPU executor thread that later replays them.
 
-    global _COHERE_V2_GRAPHS
-    _release_cohere_v2_graphs()
+    Returns the graphs handle for the model's slot, None for eager decoding (CPU, switched off, recording failed).
+    """
+
     model_device, _ = _get_model_device_and_dtype(model)
     if model_device.type != "cuda":
-        return
-    if not _cohere_cuda_graphs_enabled():
+        return None
+    if not _cohere_cuda_graphs_enabled(enabled):
         print("[INFO] Cohere 2.0 CUDA-Graphs per Einstellung deaktiviert -> eager generate.", file=sys.stderr)
-        return
-    _COHERE_V2_GRAPHS = install_cohere_v2_graphs(model, processor, _cohere_v2_language_token_ids(processor))
-    if _COHERE_V2_GRAPHS is None:
+        return None
+    graphs = install_cohere_v2_graphs(model, processor, _cohere_v2_language_token_ids(processor))
+    if graphs is None:
         gc.collect()
         torch.cuda.empty_cache()
+    return graphs
 
 
-def _cleanup_previous_model():
-    _release_cohere_v2_graphs()
-    if local_model_components.get("model") is None:
-        return
+def _unload_slot(model_id: str) -> bool:
+    """Unload one resident model and release only its memory (caller holds model_load_lock).
 
-    print("[INFO] Entlade altes lokales Modell und bereinige Speicher aggressiv...", file=sys.stderr)
-    try:
-        del local_model_components["model"]
-        del local_model_components["processor"]
-    except KeyError:
-        pass
-    local_model_components["model_identifier"] = None
-    local_model_components["model_backend"] = None
+    Its own CUDA graphs go first, then the CUDA cache is emptied (only unused blocks are freed, the weights and
+    graph pools of other resident models stay). torch.compile's cache is global: it is reset only when no other
+    model stays resident, so a second (compiled) model keeps its graphs.
+    """
 
+    slot = loaded_asr_models.pop(model_id, None)
+    if slot is None:
+        return False
+    _release_cohere_v2_graphs(slot)
+    had_model = slot.get("model") is not None
+    slot.clear()
+    if not had_model:
+        return False
+
+    print(f"[INFO] Entlade lokales Modell '{model_id}' und bereinige seinen Speicher...", file=sys.stderr)
     gc.collect()
 
     if torch.cuda.is_available():
         torch.cuda.synchronize()
         torch.cuda.empty_cache()
 
-    if DYNAMO_AVAILABLE:
+    if DYNAMO_AVAILABLE and not loaded_asr_models:
         try:
             dynamo.reset()
             print("[INFO] torch.compile Cache erfolgreich zurueckgesetzt.", file=sys.stderr)
         except Exception as exc:
             print(f"[WARNUNG] Konnte torch.compile Cache nicht zuruecksetzen: {exc}", file=sys.stderr)
+    return True
 
 
-def _store_local_model_components(model, processor, model_identifier, model_backend):
-    local_model_components.clear()
-    local_model_components.update(
-        {
-            "model": model,
-            "processor": processor,
-            "model_identifier": model_identifier,
-            "model_backend": model_backend,
-        }
-    )
+def unload_local_asr_model(model_id: str) -> bool:
+    """Unload model_id (admin apply, model removed from loaded_models); True when weights were released."""
+
+    with model_load_lock:
+        LOCAL_ASR_LOAD_ERRORS.pop(model_id, None)
+        return _unload_slot(migrate_legacy_model_id(model_id))
 
 
-def get_last_local_asr_load_error() -> Optional[str]:
+def _store_local_model_components(model_id, model, processor, model_identifier, model_backend, cohere_graphs=None):
+    loaded_asr_models[model_id] = {
+        "model": model,
+        "processor": processor,
+        "model_identifier": model_identifier,
+        "model_backend": model_backend,
+        "cohere_graphs": cohere_graphs,
+    }
+
+
+def get_last_local_asr_load_error(model_id: Optional[str] = None) -> Optional[str]:
+    """The last load error (of model_id when given; None once that model loaded)."""
+    if model_id is not None:
+        return LOCAL_ASR_LOAD_ERRORS.get(migrate_legacy_model_id(model_id))
     return LAST_LOCAL_ASR_LOAD_ERROR
+
+
+def loaded_model_identifier(model_id: str) -> Optional[Tuple[Any, ...]]:
+    slot = loaded_asr_models.get(model_id) or {}
+    return slot.get("model_identifier") if slot.get("model") is not None else None
 
 
 def _build_model_kwargs(
@@ -503,8 +533,25 @@ def _maybe_compile_whisper_model(model, use_gpu: bool):
     return model
 
 
-def load_local_asr_model(model_id: str, device_selection: str, cache_path: str, model_precision: str = "fp16") -> bool:
-    global local_model_components
+class ModelNotConfiguredError(RuntimeError):
+    """A non-admin path tried to load a model that is not in loaded_models."""
+
+
+def load_local_asr_model(
+    model_id: str,
+    device_selection: str,
+    cache_path: str,
+    model_precision: str = "fp16",
+    *,
+    cohere_cuda_graphs: Optional[bool] = None,
+    admin: bool = False,
+) -> bool:
+    """Load model_id into its own slot (other resident models stay); a no-op when it is resident as asked.
+
+    Only a model in loaded_models is ever loaded, unless ``admin`` (an admin action that is about to serve it).
+    Public requests reach this only through the batch worker, for a model they were routed to; this check is the
+    last line of defence should any path ever pass another id. Raises ModelNotConfiguredError then.
+    """
     global LAST_LOCAL_ASR_LOAD_ERROR
 
     # Last line of defence for a caller that still names the removed Cohere 03-2026: without it the unknown id
@@ -517,21 +564,29 @@ def load_local_asr_model(model_id: str, device_selection: str, cache_path: str, 
             file=sys.stderr,
         )
 
+    if not admin and model_id not in configured_model_ids():
+        message = f"Model '{model_id}' is not in loaded_models; only the server's admin decides what is loaded."
+        print(f"[FEHLER] {message}", file=sys.stderr)
+        raise ModelNotConfiguredError(message)
+
     with model_load_lock:
         normalized_precision = _normalize_model_precision(model_precision)
         target_identifier = (model_id, device_selection, cache_path, normalized_precision)
         model_backend = get_local_model_backend(model_id)
-        current_identifier = local_model_components.get("model_identifier")
+        current_slot = loaded_asr_models.get(model_id) or {}
+        current_identifier = current_slot.get("model_identifier")
 
-        if current_identifier == target_identifier and local_model_components.get("model") is not None:
+        if current_identifier == target_identifier and current_slot.get("model") is not None:
             print(
                 f"[INFO] Lokales ASR-Modell '{model_id}' auf Geraet '{device_selection}' mit Precision '{normalized_precision}' (Cache: '{cache_path or 'Standard'}') ist bereits geladen.",
                 file=sys.stderr,
             )
             LAST_LOCAL_ASR_LOAD_ERROR = None
+            LOCAL_ASR_LOAD_ERRORS.pop(model_id, None)
             return True
 
-        _cleanup_previous_model()
+        # Only this model's own slot is replaced; other resident models keep serving.
+        _unload_slot(model_id)
 
         print(
             f"[INFO] Lade lokales ASR-Modell: '{model_id}' (Backend: {model_backend}) auf Geraet '{device_selection}' mit Precision '{normalized_precision}' und Cache-Pfad: '{cache_path or 'Standard'}'...",
@@ -549,8 +604,9 @@ def load_local_asr_model(model_id: str, device_selection: str, cache_path: str, 
             if uses_parakeet_backend(model_id):
                 # ONNX weights run in onnxruntime: precision and bitsandbytes settings do not apply.
                 model = _load_parakeet_model(model_id, use_gpu, resolved_cache_path, huggingface_token)
-                _store_local_model_components(model, None, target_identifier, model_backend)
+                _store_local_model_components(model_id, model, None, target_identifier, model_backend)
                 LAST_LOCAL_ASR_LOAD_ERROR = None
+                LOCAL_ASR_LOAD_ERRORS.pop(model_id, None)
                 print(
                     f"[INFO] Modell '{model_id}' erfolgreich geladen (onnx-asr, {'CUDA' if use_gpu else 'CPU'}).",
                     file=sys.stderr,
@@ -606,22 +662,25 @@ def load_local_asr_model(model_id: str, device_selection: str, cache_path: str, 
             model_device, _ = _get_model_device_and_dtype(model)
             if not use_gpu and model_device.type != "cpu":
                 model.to("cpu")
+            cohere_graphs = None
             if uses_cohere_v2_backend(model_id):
                 # Every call passes max_new_tokens (at most 374); the snapshot's max_length=512 only made
                 # transformers warn about both being set on each batch.
                 if getattr(model, "generation_config", None) is not None:
                     model.generation_config.max_length = None
                 if not uses_bnb_quantization:
-                    _install_cohere_v2_graphs(model, processor)
+                    cohere_graphs = _install_cohere_v2_graphs(model, processor, cohere_cuda_graphs)
 
-            _store_local_model_components(model, processor, target_identifier, model_backend)
+            _store_local_model_components(model_id, model, processor, target_identifier, model_backend, cohere_graphs)
             LAST_LOCAL_ASR_LOAD_ERROR = None
+            LOCAL_ASR_LOAD_ERRORS.pop(model_id, None)
             model_device, _ = _get_model_device_and_dtype(model)
             print(f"[INFO] Modell '{model_id}' erfolgreich auf '{str(model_device)}' geladen.", file=sys.stderr)
             return True
         except Exception as exc:
             formatted_error = _format_model_load_error(model_id, exc, token_present=bool(huggingface_token))
             LAST_LOCAL_ASR_LOAD_ERROR = f"{type(exc).__name__}: {formatted_error}"
+            LOCAL_ASR_LOAD_ERRORS[model_id] = LAST_LOCAL_ASR_LOAD_ERROR
             if _is_authentication_error(exc):
                 # Expected, actionable misconfiguration: log a concise hint and
                 # skip the full traceback so it does not flood the console.
@@ -632,8 +691,8 @@ def load_local_asr_model(model_id: str, device_selection: str, cache_path: str, 
             else:
                 print(f"[FEHLER] Kritisches Problem beim Laden des Modells '{model_id}': {formatted_error}", file=sys.stderr)
                 traceback.print_exc()
-            _release_cohere_v2_graphs()
-            _store_local_model_components(None, None, None, None)
+            # A half-loaded model (weights moved, graphs failed) must not stay referenced; others are untouched.
+            _unload_slot(model_id)
             return False
 
 
@@ -775,7 +834,9 @@ def cohere_v2_max_new_tokens(audio_batch: List[np.ndarray], sample_rate: int = 1
     return max(COHERE_V2_MIN_NEW_TOKENS, int(seconds * COHERE_V2_TOKENS_PER_SECOND) + COHERE_V2_MIN_NEW_TOKENS)
 
 
-def _transcribe_cohere_v2_batch(processor, model, audio_batch: List[np.ndarray], language: str, batch_size: int) -> List[str]:
+def _transcribe_cohere_v2_batch(
+    processor, model, audio_batch: List[np.ndarray], language: str, batch_size: int, graphs: Optional[Any] = None
+) -> List[str]:
     """Cohere 2.0 through the native processor: one prompt language for the batch, "auto" = the model's own LID.
 
     Items longer than 35 s are cut at quiet points by the processor and joined again by ``audio_chunk_index``, so
@@ -796,7 +857,6 @@ def _transcribe_cohere_v2_batch(processor, model, audio_batch: List[np.ndarray],
         audio_chunk_index = inputs.get("audio_chunk_index")
         predicted_ids = None
         row_language_logits = None
-        graphs = _COHERE_V2_GRAPHS
         if graphs is not None and graphs.model is model:
             try:
                 predicted_ids = graphs.generate(inputs)
@@ -821,12 +881,23 @@ def _transcribe_cohere_v2_batch(processor, model, audio_batch: List[np.ndarray],
     return transcriptions
 
 
-def transcribe_local_asr(audio_data_np: np.ndarray, language: str) -> str:
-    return transcribe_local_asr_batch([audio_data_np], language=language, batch_size=1)[0]
+def transcribe_local_asr(audio_data_np: np.ndarray, language: str, model_id: Optional[str] = None) -> str:
+    return transcribe_local_asr_batch([audio_data_np], language=language, batch_size=1, model_id=model_id)[0]
 
 
-def transcribe_local_asr_batch(audio_batch: List[np.ndarray], language: str, batch_size: int) -> List[str]:
-    components = local_model_components
+def _resident_slot(model_id: Optional[str]) -> Dict[str, Any]:
+    """The slot of model_id; without an id the only resident one (single-model callers and tests)."""
+    if model_id is not None:
+        return loaded_asr_models.get(migrate_legacy_model_id(model_id)) or {}
+    if len(loaded_asr_models) == 1:
+        return next(iter(loaded_asr_models.values()))
+    return {}
+
+
+def transcribe_local_asr_batch(
+    audio_batch: List[np.ndarray], language: str, batch_size: int, model_id: Optional[str] = None
+) -> List[str]:
+    components = _resident_slot(model_id)
     model_backend = components.get("model_backend")
     # Parakeet (onnx-asr) has no separate processor object.
     if components.get("model") is None or (model_backend != "parakeet" and components.get("processor") is None):
@@ -841,5 +912,7 @@ def transcribe_local_asr_batch(audio_batch: List[np.ndarray], language: str, bat
     if model_backend == "parakeet":
         return _transcribe_parakeet_batch(model, audio_batch)
     if model_backend == "cohere_transcribe_v2":
-        return _transcribe_cohere_v2_batch(processor, model, audio_batch, language=language, batch_size=batch_size)
+        return _transcribe_cohere_v2_batch(
+            processor, model, audio_batch, language=language, batch_size=batch_size, graphs=components.get("cohere_graphs")
+        )
     return _transcribe_whisper_batch(processor, model, audio_batch, language=language)
