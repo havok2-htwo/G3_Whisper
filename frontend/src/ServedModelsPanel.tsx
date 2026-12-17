@@ -41,7 +41,9 @@ export type ServedModelState = {
   error?: string | null;
 };
 
-export type ServedFieldOption = { value: string; label: string; disabled?: boolean; note?: string };
+/** note: shown after the label ("(no bf16 on this GPU)"); hint: shown under the field while this disabled option is the
+ * effective value (default for bf16: "This GPU has no bf16: the model loads in float16."). */
+export type ServedFieldOption = { value: string; label: string; disabled?: boolean; note?: string; hint?: string };
 
 export type ServedField = {
   key: string; // override key in the entry, e.g. "gpu_device"
@@ -392,7 +394,7 @@ export function ServedModelsPanel(props: ServedModelsPanelProps) {
       if (field.role === "precision") {
         const effective = String(configured(field, entry) ?? "");
         const option = options.find((item) => item.value === effective);
-        if (/bf(loat)?16/i.test(effective) && option?.disabled) extraHint = "This GPU has no bf16: the model loads in float16.";
+        if (option?.disabled) extraHint = option.hint ?? (/bf(loat)?16/i.test(effective) ? "This GPU has no bf16: the model loads in float16." : null);
       }
     } else if (field.kind === "bool") {
       control = (
