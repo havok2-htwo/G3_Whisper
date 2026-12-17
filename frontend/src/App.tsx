@@ -1223,21 +1223,23 @@ export default function App() {
 
   if (authState === "loading") {
     return (
-      <div className="shell login-shell">
+      <>
         <ToastHost />
         {bootError ? (
-          <section className="panel login-panel">
+          <AuthFrame service="G3 Whisper" title="G3 Whisper" titleId="boot-title">
             <div className="banner danger" role="alert">
               <span>Could not reach the server: {bootError}</span>
               <button type="button" className="secondary-button small-button" onClick={() => void bootstrap()}>
                 Retry
               </button>
             </div>
-          </section>
+          </AuthFrame>
         ) : (
-          <div className="state"><span className="spinner" />Loading…</div>
+          <div className="auth-frame">
+            <div className="state" role="status"><span className="spinner" />Loading…</div>
+          </div>
         )}
-      </div>
+      </>
     );
   }
 

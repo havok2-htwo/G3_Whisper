@@ -1,7 +1,9 @@
-// G3 shared admin chrome (STANDARD.md schema 2, section 2): header block, status chips, tab bar, hash routing and the
-// login frame. Meant to be copied verbatim to frontend/src/AdminChrome.tsx in G3_EMBED, G3_RERANK, G3_WHISPER and
-// G3_OmniVoice. Do not edit per repo. Imports only from react and the shared PerfPanel; React 18 and 19 types; ES2020.
-import { useEffect, useRef, useState } from "react";
+// G3 shared admin chrome (G3 admin UI standard, schema 2, section 2): header block, status chips, tab bar, hash
+// routing and the login frame. Copy verbatim to frontend/src/AdminChrome.tsx in G3_EMBED, G3_RERANK, G3_WHISPER and
+// G3_OmniVoice. Do not edit per repo. The tab panels stay repo code:
+//   <main role="tabpanel" id={`panel-${id}`} aria-labelledby={`tab-${id}`} className="tab-panel">
+// Styles come from g3-base.css only. Imports only from react and ./PerfPanel; React 18 and 19 types; ES2020.
+import { useCallback, useEffect, useState } from "react";
 import type { KeyboardEvent as ReactKeyboardEvent, ReactNode } from "react";
 import type { PerfSnapshot } from "./PerfPanel";
 
@@ -9,50 +11,50 @@ export type ChromeTab = { id: string; label: string; dirty?: boolean };
 export type Tone = "ok" | "warn" | "danger" | "info" | "accent" | "plain";
 export type StateBadge = { tone: Tone; label: string; title?: string };
 
-function hashId(): string {
-  return window.location.hash.replace(/^#/, "");
+function readHash(): string {
+  return window.location.hash.replace(/^#\/?/, "");
+}
+
+function focusTab(id: string) {
+  window.requestAnimationFrame(() => {
+    const element = document.getElementById(`tab-${id}`);
+    if (element) element.focus();
+  });
 }
 
 /** Selected tab from location.hash; select(id) writes the hash. Unknown ids fall back to tabs[0]. */
 export function useHashTab(tabIds: readonly string[]): [string, (id: string, focus?: boolean) => void] {
-  const idsKey = tabIds.join("|");
-  const resolve = () => {
-    const id = hashId();
-    return tabIds.indexOf(id) >= 0 ? id : tabIds[0] ?? "";
-  };
-  const [active, setActive] = useState<string>(resolve);
-
+  const [hash, setHash] = useState<string>(() => readHash());
   useEffect(() => {
-    const onHash = () => setActive(resolve());
-    onHash();
+    const onHash = () => setHash(readHash());
     window.addEventListener("hashchange", onHash);
     return () => window.removeEventListener("hashchange", onHash);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [idsKey]);
-
-  function select(id: string, focus = false) {
-    const next = tabIds.indexOf(id) >= 0 ? id : tabIds[0] ?? "";
-    if (hashId() !== next) window.location.hash = next;
-    setActive(next);
-    if (focus) window.requestAnimationFrame(() => document.getElementById(`tab-${next}`)?.focus());
-  }
-
+  }, []);
+  const active = tabIds.indexOf(hash) >= 0 ? hash : tabIds[0] ?? "";
+  const select = useCallback((id: string, focus?: boolean) => {
+    setHash(id);
+    // A new history entry, so back/forward walk through the tabs.
+    if (readHash() !== id) window.location.hash = id;
+    if (focus) focusTab(id);
+  }, []);
   return [active, select];
 }
 
-/** GPU chip text: every card the service uses as "GPU <nvml_index> · <name>", "CPU" without one, "—" before data. */
+/** GPU chip text from the shared perf feed: the cards this service uses, "CPU" without one, "—" before a sample. */
 export function gpuChipText(snapshot: PerfSnapshot | null): { text: string; title: string } {
-  if (!snapshot) return { text: "—", title: "No performance sample yet" };
+  if (!snapshot) return { text: "—", title: "No GPU sample yet" };
   const used = snapshot.gpus.filter((gpu) => gpu.used_by_service);
   if (used.length === 0) return { text: "CPU", title: "This service uses no GPU" };
-  const names = used.map((gpu) => {
-    const name = gpu.name.replace(/^NVIDIA\s+/i, "").replace(/^GeForce\s+/i, "");
-    return gpu.nvml_index !== null && gpu.nvml_index !== undefined ? `GPU ${gpu.nvml_index} · ${name}` : name;
-  });
-  const text = names.join(", ");
+  const text = used
+    .map((gpu) => {
+      const name = gpu.name.replace(/^NVIDIA\s+/i, "").replace(/^GeForce\s+/i, "");
+      return gpu.nvml_index !== null && gpu.nvml_index !== undefined ? `GPU ${gpu.nvml_index} · ${name}` : name;
+    })
+    .join(", ");
   return { text, title: text };
 }
 
+/** One header chip: label + value; the tooltip sits on the whole chip. */
 function Chip(props: { label: string; title?: string; children: ReactNode }) {
   return (
     <span className="chip" title={props.title}>
@@ -63,14 +65,14 @@ function Chip(props: { label: string; title?: string; children: ReactNode }) {
 }
 
 export function AdminHeader(props: {
-  service: string;
+  service: string; // "G3 Embed"
   state: StateBadge;
   models: { text: string; title?: string } | null;
   gpu: { text: string; title?: string };
-  apiKeyCount: number | null;
+  apiKeyCount: number | null; // null = not loaded yet
   version?: string | null;
   onLogout: () => void;
-  docsHref?: string;
+  docsHref?: string; // default "/docs"
 }) {
   const { service, state, models, gpu, apiKeyCount, version, onLogout, docsHref = "/docs" } = props;
   return (
@@ -82,17 +84,19 @@ export function AdminHeader(props: {
           <span className={`badge ${state.tone}`} title={state.title}>
             {state.label}
           </span>
-          <Chip label="Models" title={models?.title}>
+          <Chip label="Models" title={models ? models.title : undefined}>
             {models ? models.text : "—"}
           </Chip>
-          <Chip label="GPU" title={gpu.title}>
+          <Chip label="GPU" title={gpu.title ?? gpu.text}>
             {gpu.text}
           </Chip>
-          <a className="chip" href="#api-keys" title="Show the API keys">
+          <a className="chip" href="#api-keys" title="Manage API keys">
             <span className="card-label">API</span>
-            <span className="value">
-              {apiKeyCount === null ? "—" : apiKeyCount > 0 ? <span className="badge ok">Protected</span> : <span className="badge warn">Open</span>}
-            </span>
+            {apiKeyCount === null ? (
+              <span className="value">—</span>
+            ) : (
+              <span className={`badge ${apiKeyCount > 0 ? "ok" : "warn"}`}>{apiKeyCount > 0 ? "Protected" : "Open"}</span>
+            )}
           </a>
           {version ? <Chip label="Version">{version.startsWith("v") ? version : `v${version}`}</Chip> : null}
         </div>
@@ -109,60 +113,65 @@ export function AdminHeader(props: {
   );
 }
 
-export function TabBar(props: { tabs: ChromeTab[]; active: string; onSelect: (id: string, focus?: boolean) => void }) {
+export function TabBar(props: {
+  tabs: ChromeTab[]; // already filtered (OmniVoice hides fine-tuning tabs)
+  active: string;
+  onSelect: (id: string, focus?: boolean) => void;
+}) {
   const { tabs, active, onSelect } = props;
-  const navRef = useRef<HTMLElement | null>(null);
 
+  // On phones the tab bar scrolls sideways: keep the selected tab in view.
   useEffect(() => {
-    const button = navRef.current?.querySelector<HTMLElement>(`#tab-${active}`);
-    if (button && typeof button.scrollIntoView === "function") button.scrollIntoView({ block: "nearest", inline: "nearest" });
+    const element = document.getElementById(`tab-${active}`);
+    if (element && typeof element.scrollIntoView === "function") element.scrollIntoView({ block: "nearest", inline: "nearest" });
   }, [active]);
 
   function onKeyDown(event: ReactKeyboardEvent<HTMLButtonElement>) {
     const index = tabs.findIndex((tab) => tab.id === active);
-    let next = -1;
+    let next: number;
     if (event.key === "ArrowRight") next = (index + 1) % tabs.length;
-    if (event.key === "ArrowLeft") next = (index - 1 + tabs.length) % tabs.length;
-    if (event.key === "Home") next = 0;
-    if (event.key === "End") next = tabs.length - 1;
-    if (next < 0) return;
+    else if (event.key === "ArrowLeft") next = (index - 1 + tabs.length) % tabs.length;
+    else if (event.key === "Home") next = 0;
+    else if (event.key === "End") next = tabs.length - 1;
+    else return;
     event.preventDefault();
     onSelect(tabs[next].id, true);
   }
 
   return (
-    <nav className="tab-bar" role="tablist" aria-label="Sections" ref={navRef}>
-      {tabs.map((tab) => (
-        <button
-          key={tab.id}
-          id={`tab-${tab.id}`}
-          type="button"
-          role="tab"
-          className="tab-button"
-          aria-selected={active === tab.id}
-          aria-controls={`panel-${tab.id}`}
-          tabIndex={active === tab.id ? 0 : -1}
-          onClick={() => onSelect(tab.id)}
-          onKeyDown={onKeyDown}
-        >
-          {tab.label}
-          {tab.dirty ? <span className="tab-dot" aria-label="unsaved changes" /> : null}
-        </button>
-      ))}
+    <nav className="tab-bar" role="tablist" aria-label="Sections">
+      {tabs.map((tab) => {
+        const selected = tab.id === active;
+        return (
+          <button
+            key={tab.id}
+            id={`tab-${tab.id}`}
+            type="button"
+            role="tab"
+            className="tab-button"
+            aria-selected={selected}
+            aria-controls={`panel-${tab.id}`}
+            tabIndex={selected ? 0 : -1}
+            onClick={() => onSelect(tab.id)}
+            onKeyDown={onKeyDown}
+          >
+            {tab.label}
+            {tab.dirty ? <span className="tab-dot" aria-label="unsaved changes" /> : null}
+          </button>
+        );
+      })}
     </nav>
   );
 }
 
-/** Login, first setup and forced password change: eyebrow + h1 in one centred panel. */
+/** Login, first setup, forced password change and the boot states: eyebrow + h1 in one centred panel. */
 export function AuthFrame(props: { service: string; title: string; children: ReactNode; titleId?: string }) {
-  const { title, children, titleId } = props;
+  const { service, title, children, titleId = "auth-title" } = props;
   return (
-    <div className="shell login-shell">
-      <main className="panel login-panel" aria-labelledby={titleId}>
-        <div className="titles">
-          <p className="eyebrow">G3 GPU service · Admin</p>
-          <h1 id={titleId}>{title}</h1>
-        </div>
+    <div className="auth-frame">
+      <main className="panel auth-panel" aria-labelledby={titleId} data-service={service}>
+        <p className="eyebrow">G3 GPU service · Admin</p>
+        <h1 id={titleId}>{title}</h1>
         {children}
       </main>
     </div>

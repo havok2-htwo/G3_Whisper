@@ -4,21 +4,10 @@
  */
 
 /* ---------- layout ---------- */
-/* Standard schema 2, section 6: these rules move into g3-base.css when it is updated in all four G3 repos at once;
-   until then they live here. They stop the header chips and the tab bar from widening the page on phones. */
-.shell > * { min-width: 0; }
-.app-header .titles { min-width: 0; max-width: 100%; }
-.status-strip { min-width: 0; max-width: 100%; }
-.panel-actions { margin-left: auto; }
-.tab-panel { display: grid; gap: var(--sp-5); align-content: start; min-width: 0; }
-.tab-panel[hidden] { display: none; }
+/* Page frame, .tab-panel, .panel-actions and the login frame come from g3-base.css (schema 2). */
 .tab-panel h3 { margin-top: var(--sp-2); }
 .stat-row { grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); }
 .stat-row .card-value { font-size: var(--fs-lg); }
-
-.login-shell { min-height: 100vh; align-content: center; justify-items: center; }
-.login-panel { width: min(440px, 100%); }
-.login-panel .titles { display: grid; gap: var(--sp-2); }
 
 .form-stack { display: grid; gap: var(--sp-4); }
 .form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--sp-4); align-items: start; }

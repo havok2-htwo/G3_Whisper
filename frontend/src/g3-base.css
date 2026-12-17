@@ -1,10 +1,10 @@
 /*
- * G3 admin UI base (shared by G3_RERANK, G3_EMBED, G3_WHISPER, G3_OmniVoice).
- * Copy this file verbatim to frontend/src/g3-base.css and import it FIRST in main.tsx
- * (before the repo's own app.css). Do not edit it per repo; repo-specific rules go in app.css
+ * G3 admin UI base (shared by G3_RERANK, G3_EMBED, G3_WHISPER, G3_OmniVoice and G3_Bridge).
+ * Copy this file verbatim to frontend/src/g3-base.css (G3_Bridge: g3bridge/static/g3-base.css) and import it FIRST
+ * (before the repo's own css). Do not edit it per repo; repo-specific rules go in app.css / style.css
  * and must use only the var(--...) tokens below (no raw hex/rgba colours, no raw radii).
  * Source lineage: G3_RERANK app.css (look), OmniVoice (focus ring, 40px+ touch targets).
- * Standard: uiharm/STANDARD.md, schema 1.
+ * Standard: G3 admin UI standard, schema 2.
  */
 
 /* ---------- 1. Tokens ---------- */
@@ -246,6 +246,13 @@ input[aria-invalid="true"], select[aria-invalid="true"] { border-color: var(--da
 
 /* ---------- 5. Layout ---------- */
 .shell { width: var(--shell-width); margin: 0 auto; padding: var(--sp-6) 0 var(--sp-14); display: grid; gap: var(--sp-5); }
+.shell > * { min-width: 0; } /* header chips and the tab bar must not widen the grid track (phone page scrolled sideways) */
+/* one tab panel of the admin UI: <main role="tabpanel" class="tab-panel"> */
+.tab-panel { display: grid; gap: var(--sp-5); align-content: start; min-width: 0; }
+.tab-panel[hidden] { display: none; }
+/* login, first setup and password change (AdminChrome AuthFrame): one centred panel */
+.auth-frame { min-height: 100vh; display: grid; place-items: center; padding: var(--sp-6) var(--sp-4); }
+.auth-panel { width: min(440px, 100%); }
 .grid { display: grid; gap: var(--sp-4); }
 .grid > * { min-width: 0; } /* never let a wide table push the page wider than the viewport */
 .grid-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -261,6 +268,7 @@ input[aria-invalid="true"], select[aria-invalid="true"] { border-color: var(--da
 }
 .panel-head { display: flex; flex-wrap: wrap; gap: var(--sp-3); align-items: baseline; justify-content: space-between; }
 .panel-head .hint { flex-basis: 100%; }
+.panel-actions { margin-left: auto; }
 
 .card {
   min-width: 0; display: grid; gap: var(--sp-1);
@@ -276,9 +284,9 @@ input[aria-invalid="true"], select[aria-invalid="true"] { border-color: var(--da
 
 /* ---------- 6. Header + tabs ---------- */
 .app-header { display: flex; flex-wrap: wrap; gap: var(--sp-4); align-items: flex-end; justify-content: space-between; }
-.app-header .titles { display: grid; gap: var(--sp-1); }
+.app-header .titles { display: grid; gap: var(--sp-1); min-width: 0; max-width: 100%; }
 .app-header .actions { display: flex; flex-wrap: wrap; gap: var(--sp-2); }
-.status-strip { display: flex; flex-wrap: wrap; gap: var(--sp-2); }
+.status-strip { display: flex; flex-wrap: wrap; gap: var(--sp-2); min-width: 0; max-width: 100%; }
 
 .tab-bar {
   display: flex; gap: var(--sp-1); padding: 6px; overflow-x: auto; scrollbar-width: thin;
