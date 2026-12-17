@@ -906,7 +906,7 @@ configure. The setting `loaded_models` is the ordered list of served models, `lo
   default model's top-level values).
 - **Startup:** every entry is loaded and warmed up one after the other, the default first, each with its own values and
   its own CUDA graphs. A model that is not downloaded or fails to load is logged and shown as `failed`; the others still load.
-- **Admin apply:** `PUT /api/admin/models/served` (admin UI: Models tab, "Served models") loads added models, unloads removed
+- **Admin apply:** `PUT /api/admin/models/served` (admin UI: Models tab, one "Models" table: Loaded, Default, Overrides, Download and Delete per model) loads added models, unloads removed
   ones (queued jobs of a removed model move to the default model) and reloads only entries whose load values (device,
   precision, cache path, own CUDA-graph switch) changed. An unload releases only that model's memory and CUDA graphs;
   `torch.compile`'s global cache (the compiled Whisper graphs and their CUDA-graph pool) is reset when the unloaded model

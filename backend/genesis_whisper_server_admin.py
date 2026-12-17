@@ -68,6 +68,7 @@ from .genesis_whisper_server_history import (
 from .genesis_whisper_server_local_asr_engine import (
     device_supports_bf16,
     get_last_local_asr_load_error,
+    is_local_model_loading,
     load_local_asr_model,
     loaded_model_identifier,
     unload_local_asr_model,
@@ -307,16 +308,22 @@ def _settings_options() -> Dict[str, List[Dict[str, Any]]]:
 
 
 def _resident_info(model_id: str) -> Dict[str, Any]:
-    """Device and weight size of a resident model (None when it is not resident or the size is unknown)."""
+    """Device, weight size and precision of a resident model (None when it is not resident or unknown).
+
+    ``precision`` is the dtype the weights really have (first floating-point parameter, e.g. "float16" for a bf16
+    setting on a card without bf16); ``requested_precision`` the precision setting it was loaded with ("bf16").
+    ONNX models (Parakeet) have neither.
+    """
 
     slot = loaded_asr_models.get(model_id) or {}
     model = slot.get("model")
     identifier = slot.get("model_identifier") or ()
-    info: Dict[str, Any] = {"device": None, "weights_mb": None}
+    info: Dict[str, Any] = {"device": None, "weights_mb": None, "precision": None, "requested_precision": None}
     if model is None:
         return info
     info["device"] = identifier[1] if len(identifier) > 1 else None
     if isinstance(model, torch.nn.Module):
+        info["requested_precision"] = identifier[3] if len(identifier) > 3 else None
         try:
             parameter = next(model.parameters())
             info["device"] = str(parameter.device)
@@ -325,14 +332,19 @@ def _resident_info(model_id: str) -> Dict[str, Any]:
             info["weights_mb"] = round(total / (1024 * 1024), 1)
         except StopIteration:
             pass
+        dtype = next((p.dtype for p in model.parameters() if p.is_floating_point()), None)
+        if dtype is not None:
+            info["precision"] = str(dtype).replace("torch.", "")
     return info
 
 
 def _serving_state(model_id: str, served: bool) -> str | None:
-    """resident / failed / not_loaded for a served model (None for a model that is not served)."""
+    """resident / loading / failed / not_loaded for a served model (None for a model that is not served)."""
 
     if not served:
         return None
+    if is_local_model_loading(model_id):
+        return "loading"
     if is_local_model_loaded(model_id):
         return "resident"
     if get_last_local_asr_load_error(model_id):

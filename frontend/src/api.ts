@@ -98,10 +98,14 @@ export type ManagedModel = {
   backend: string;
   active: boolean;
   served?: boolean;
-  serving_state?: "resident" | "failed" | "not_loaded" | null;
+  // Served models only: resident, loading (a load is running right now), failed or not_loaded.
+  serving_state?: "resident" | "loading" | "failed" | "not_loaded" | null;
   load_error?: string | null;
   device?: string | null;
   weights_mb?: number | null;
+  // Resident models: dtype of the loaded weights ("float16") and the precision setting it was loaded with ("bf16").
+  precision?: string | null;
+  requested_precision?: string | null;
   loaded: boolean;
   status: string;
   local_path: string | null;
@@ -460,7 +464,7 @@ export async function getSettings() {
 
 export const ACTIVE_MODEL_CHANGED = "active_model_changed";
 
-// local_model stays out: only selectModel changes the model, a form opened before a switch must not switch it back.
+// local_model stays out: only the served-models apply changes the default model, a form opened before a switch must not switch it back.
 // expected_local_model stops that form from writing the old model's values onto the new one: the save then fails with
 // ACTIVE_MODEL_CHANGED.
 // The Hugging Face token travels only when a new one was typed (tokenDraft) or an explicit clear was asked for;
@@ -484,13 +488,6 @@ export async function saveSettings(settings: AdminSettings, token?: { draft: str
   return requestJson<SettingsSaveResponse>("/api/admin/settings", {
     method: "PUT",
     body: JSON.stringify(payload),
-  });
-}
-
-export async function selectModel(modelId: string) {
-  return requestJson<SettingsSaveResponse>("/api/admin/models/select", {
-    method: "POST",
-    body: JSON.stringify({ model_id: modelId }),
   });
 }
 

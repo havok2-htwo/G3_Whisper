@@ -1441,9 +1441,12 @@ Response shape:
 ```
 
 `active` marks the default model, `served` the models in `loaded_models`, `loaded` the models resident in memory.
-Served models also carry `serving_state` (`resident`, `failed`, `not_loaded`), `load_error` (the last load error),
-`device` and `weights_mb` (of a resident torch model, else `null`). The list is always the full catalog, so the admin
-can download and choose.
+Served models also carry `serving_state` (`resident`, `loading` while a load of that model runs, `failed`,
+`not_loaded`), `load_error` (the last load error), `device` and `weights_mb` (of a resident torch model, else `null`).
+A resident torch model also reports `precision`, the dtype its weights really have (`float16`, `bfloat16`,
+`float32`; e.g. `float16` for a `bf16` setting on a card without bf16), and `requested_precision`, the precision
+setting it was loaded with (`bf16`, `fp16`, `fp32`, `int8_bnb`, `fp8`); both are `null` otherwise (Parakeet runs in
+ONNX and has neither). The list is always the full catalog, so the admin can download and choose.
 
 Status values currently used:
 

@@ -1,4 +1,4 @@
-import { FormEvent, KeyboardEvent, ReactNode, startTransition, useEffect, useRef, useState } from "react";
+import { FormEvent, ReactNode, startTransition, useEffect, useRef, useState } from "react";
 
 import {
   ACTIVE_MODEL_CHANGED,
@@ -41,12 +41,15 @@ import {
   runBenchmark,
   savePreset,
   saveSettings,
-  selectModel,
   setServedModels,
   whoami,
 } from "./api";
+import { AdminHeader, AuthFrame, TabBar, gpuChipText, useHashTab } from "./AdminChrome";
 import { ApiKeysPanel } from "./ApiKeysPanel";
-import { PerfPanel, clearPerfHistory, fmt, gpuTitle, usePerfFeed, usePerfLatest } from "./PerfPanel";
+import { PerfPanel, clearPerfHistory, fmt, usePerfFeed, usePerfLatest } from "./PerfPanel";
+import { ServedModelsPanel, servedModelsChip, servedStateBadge } from "./ServedModelsPanel";
+import type { ServedEntry } from "./ServedModelsPanel";
+import { deviceLabeler, servedCatalog, servedFields, servedSaved, servedStates, toLoadedModels } from "./servedModels";
 import { KeepEdits, mergeServerSettings } from "./settingsForm";
 import { ToastHost, toast } from "./Toasts";
 import { useVisiblePolling } from "./usePolling";
@@ -89,11 +92,7 @@ const TABS = [
   { id: "account", label: "Account" },
 ] as const;
 type TabId = (typeof TABS)[number]["id"];
-
-function tabFromHash(): TabId {
-  const id = window.location.hash.replace(/^#/, "");
-  return (TABS.find((tab) => tab.id === id)?.id ?? "dashboard") as TabId;
-}
+const TAB_IDS: readonly string[] = TABS.map((entry) => entry.id);
 
 const PIPELINE_MODES: Array<{ value: AudioProcessMode; label: string; description: string }> = [
   { value: "embedding", label: "Voice embedding", description: "One normalized 192-D ReDimNet2 voice vector." },
@@ -251,47 +250,6 @@ function describeDebugAudioReason(reason?: string | null) {
   return reason ? `Not retained: ${reason.replace(/_/g, " ")}.` : "Audio was not retained.";
 }
 
-function formatModelSize(model: ManagedModel) {
-  if (model.size_on_disk_gb !== null && model.size_on_disk_gb !== undefined) {
-    return model.size_on_disk_gb < 1
-      ? formatFixed(model.size_on_disk_gb * 1024, 0, " MB")
-      : formatFixed(model.size_on_disk_gb, 1, " GB");
-  }
-  if (model.approx_size_gb !== null && model.approx_size_gb !== undefined) {
-    return model.approx_size_gb < 1
-      ? `~${formatFixed(model.approx_size_gb * 1024, 0, " MB")}`
-      : `~${formatFixed(model.approx_size_gb, 1, " GB")}`;
-  }
-  return DASH;
-}
-
-function modelStatusBadge(status: string): { text: string; tone: string } {
-  if (status === "ready") {
-    return { text: "Cached", tone: "ok" };
-  }
-  if (status === "downloading") {
-    return { text: "Downloading", tone: "warn" };
-  }
-  if (status === "partial") {
-    return { text: "Partial", tone: "warn" };
-  }
-  if (status === "error") {
-    return { text: "Failed", tone: "danger" };
-  }
-  return { text: "Not cached", tone: "plain" };
-}
-
-function formatBackendLabel(backend: string) {
-  if (backend === "cohere_transcribe_v2") {
-    return "Cohere 2.0";
-  }
-  return backend === "parakeet" ? "Parakeet (ONNX)" : "Whisper";
-}
-
-function resolveModelPath(model: ManagedModel) {
-  return model.local_path || model.cache_path || model.storage_root;
-}
-
 function describeBenchmarkWorkflow(workflow: BenchmarkWorkflow) {
   if (workflow === "cohere_v2_audio_batch") {
     return "Cohere 2.0 whole-audio batch";
@@ -423,20 +381,6 @@ function Card({ label, value, sub, title }: { label: string; value: ReactNode; s
   );
 }
 
-function Chip({ label, children, title, onClick }: { label: string; children: ReactNode; title?: string; onClick?: () => void }) {
-  const content = (
-    <>
-      <span className="card-label">{label}</span>
-      <span className="value" title={title}>{children}</span>
-    </>
-  );
-  return onClick ? (
-    <button type="button" className="chip chip-button" onClick={onClick} title={title}>{content}</button>
-  ) : (
-    <span className="chip">{content}</span>
-  );
-}
-
 type NumberFieldProps = {
   label: string;
   value: number;
@@ -490,299 +434,6 @@ function CheckField({ label, checked, onChange, hint, disabled, tone }: {
   );
 }
 
-type ModelPickerProps = {
-  models: ManagedModel[];
-  locked: boolean;
-  selectingModelId: string | null;
-  startingDownloadId: string | null;
-  onLoad: (model: ManagedModel) => void;
-  onDownload: (model: ManagedModel) => void;
-};
-
-function ModelPicker({ models, locked, selectingModelId, startingDownloadId, onLoad, onDownload }: ModelPickerProps) {
-  const backends = Array.from(new Set(models.map((model) => model.backend)));
-  if (models.length === 0) {
-    return <div className="state"><span className="spinner" />Loading models…</div>;
-  }
-  return (
-    <div className="model-picker">
-      {backends.map((backend) => (
-        <div className="model-picker-group" key={backend}>
-          <h3>{formatBackendLabel(backend)}</h3>
-          {models
-            .filter((model) => model.backend === backend)
-            .map((model) => {
-              const isDownloading = model.status === "downloading";
-              const isSelecting = selectingModelId === model.id;
-              const status = modelStatusBadge(model.status);
-              return (
-                <div className={`model-picker-row ${model.active ? "active" : ""}`} key={model.id}>
-                  <div className="model-picker-name">
-                    <strong>{model.label}</strong>
-                    <span className="mono hint">{model.id}</span>
-                    {model.error && <span className="field-error">{model.error}</span>}
-                  </div>
-                  <div className="model-picker-markers">
-                    <span className={`badge ${status.tone}`}>{status.text}</span>
-                    {model.active && <span className="badge accent">Active</span>}
-                    {model.loaded && <span className="badge ok">Loaded</span>}
-                    {model.active && !model.loaded && <span className="badge plain">Not loaded</span>}
-                  </div>
-                  <div className="model-picker-action">
-                    {model.status === "ready" ? (
-                      !(model.active && model.loaded) && (
-                        <button
-                          type="button"
-                          className="secondary-button small-button"
-                          onClick={() => onLoad(model)}
-                          disabled={locked}
-                          aria-busy={isSelecting || undefined}
-                        >
-                          {isSelecting ? "Loading…" : "Load"}
-                        </button>
-                      )
-                    ) : (
-                      <button
-                        type="button"
-                        className="secondary-button small-button"
-                        onClick={() => onDownload(model)}
-                        disabled={isDownloading || startingDownloadId === model.id}
-                        aria-busy={isDownloading || startingDownloadId === model.id || undefined}
-                      >
-                        {isDownloading ? "Downloading…" : startingDownloadId === model.id ? "Starting…" : "Download"}
-                      </button>
-                    )}
-                  </div>
-                </div>
-              );
-            })}
-        </div>
-      ))}
-    </div>
-  );
-}
-
-type ServedModelsEditorProps = {
-  models: ManagedModel[];
-  served: LoadedModelEntry[];
-  defaultModel: string;
-  devices: AdminOption[];
-  precisions: AdminOption[];
-  languages: AdminOption[];
-  locked: boolean;
-  busy: boolean;
-  onApply: (entries: LoadedModelEntry[], defaultModel: string) => void;
-};
-
-const SERVING_STATE_LABEL: Record<string, { text: string; tone: string }> = {
-  resident: { text: "Resident", tone: "ok" },
-  failed: { text: "Failed", tone: "danger" },
-  not_loaded: { text: "Not resident", tone: "plain" },
-};
-
-function cleanEntry(entry: LoadedModelEntry): LoadedModelEntry {
-  const next: LoadedModelEntry = { id: entry.id };
-  if (entry.local_gpu_device) next.local_gpu_device = entry.local_gpu_device;
-  if (entry.local_model_precision) next.local_model_precision = entry.local_model_precision;
-  if (typeof entry.batch_max_segments === "number" && entry.batch_max_segments > 0) next.batch_max_segments = entry.batch_max_segments;
-  if (typeof entry.cohere_cuda_graphs === "boolean") next.cohere_cuda_graphs = entry.cohere_cuda_graphs;
-  if (entry.transcription_language) next.transcription_language = entry.transcription_language;
-  return next;
-}
-
-/** "Loaded" per downloaded model, one default among them and each model's own overrides (blank = global). */
-function ServedModelsEditor({
-  models, served, defaultModel, devices, precisions, languages, locked, busy, onApply,
-}: ServedModelsEditorProps) {
-  const serverKey = JSON.stringify([served, defaultModel]);
-  const [draft, setDraft] = useState<LoadedModelEntry[]>(served);
-  const [draftDefault, setDraftDefault] = useState(defaultModel);
-  const [editing, setEditing] = useState<string | null>(null);
-  const appliedKey = useRef(serverKey);
-  useEffect(() => {
-    if (appliedKey.current !== serverKey) {
-      appliedKey.current = serverKey;
-      setDraft(served);
-      setDraftDefault(defaultModel);
-    }
-  }, [serverKey, served, defaultModel]);
-
-  const servedIds = new Set(draft.map((entry) => entry.id));
-  const candidates = models.filter((model) => model.status === "ready" || model.served || servedIds.has(model.id));
-  const dirty = JSON.stringify([draft.map(cleanEntry), draftDefault]) !== JSON.stringify([served.map(cleanEntry), defaultModel]);
-
-  function toggle(model: ManagedModel, checked: boolean) {
-    setDraft((current) => {
-      if (checked) return current.some((entry) => entry.id === model.id) ? current : [...current, { id: model.id }];
-      const next = current.filter((entry) => entry.id !== model.id);
-      if (draftDefault === model.id && next.length > 0) setDraftDefault(next[0].id);
-      return next;
-    });
-  }
-
-  function update(id: string, patch: Partial<LoadedModelEntry>) {
-    setDraft((current) => current.map((entry) => (entry.id === id ? { ...entry, ...patch } : entry)));
-  }
-
-  if (candidates.length === 0) {
-    return <div className="state"><span className="spinner" />Loading models…</div>;
-  }
-  return (
-    <div className="model-picker">
-      {candidates.map((model) => {
-        const entry = draft.find((item) => item.id === model.id);
-        const state = model.serving_state ? SERVING_STATE_LABEL[model.serving_state] : null;
-        const isCohere = model.backend === "cohere_transcribe_v2";
-        const noBf16 = devices.find((option) => option.value === entry?.local_gpu_device)?.bf16 === false;
-        const precisionOptions = noBf16
-          ? precisions.filter((option) => option.value !== "bf16" || option.value === entry?.local_model_precision)
-          : precisions;
-        return (
-          <div className={`model-picker-row ${draftDefault === model.id && entry ? "active" : ""}`} key={model.id}>
-            <div className="model-picker-name">
-              <strong>{model.label}</strong>
-              <span className="mono hint">{model.id}</span>
-              {model.serving_state && (
-                <span className="hint">
-                  {model.device ? `Device ${model.device}` : "Device —"}
-                  {typeof model.weights_mb === "number" ? ` · weights ${fmt(model.weights_mb / 1024, 2)} GB` : ""}
-                </span>
-              )}
-              {model.load_error && <span className="field-error">{model.load_error}</span>}
-            </div>
-            <div className="model-picker-markers">
-              <label className="check-inline">
-                <input
-                  type="checkbox"
-                  checked={Boolean(entry)}
-                  disabled={locked || busy || (Boolean(entry) && draft.length === 1) || (!entry && model.status !== "ready")}
-                  onChange={(event) => toggle(model, event.target.checked)}
-                />{" "}
-                Loaded
-              </label>
-              <label className="check-inline">
-                <input
-                  type="radio"
-                  name="served-default"
-                  checked={draftDefault === model.id}
-                  disabled={locked || busy || !entry}
-                  onChange={() => setDraftDefault(model.id)}
-                />{" "}
-                Default
-              </label>
-              {state && <span className={`badge ${state.tone}`}>{state.text}</span>}
-            </div>
-            <div className="model-picker-action">
-              {entry && (
-                <button
-                  type="button"
-                  className="secondary-button small-button"
-                  onClick={() => setEditing(editing === model.id ? null : model.id)}
-                  disabled={locked || busy}
-                >
-                  {editing === model.id ? "Close" : "Overrides"}
-                </button>
-              )}
-            </div>
-            {entry && editing === model.id && (
-              <div className="form-grid served-overrides">
-                <label>
-                  <span>Device</span>
-                  <select
-                    value={entry.local_gpu_device ?? ""}
-                    onChange={(event) => update(model.id, { local_gpu_device: event.target.value || undefined })}
-                  >
-                    <option value="">Global setting</option>
-                    {devices.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
-                  </select>
-                </label>
-                {model.backend !== "parakeet" && (
-                  <label>
-                    <span>Precision</span>
-                    <select
-                      value={entry.local_model_precision ?? ""}
-                      onChange={(event) => update(model.id, { local_model_precision: event.target.value || undefined })}
-                    >
-                      <option value="">Model default / profile</option>
-                      {precisionOptions.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
-                    </select>
-                    {noBf16 && <span className="hint">This card has no bf16: a bf16 setting loads in fp16.</span>}
-                  </label>
-                )}
-                <label>
-                  <span>Inference batch size</span>
-                  <input
-                    type="number"
-                    min={1}
-                    step={1}
-                    placeholder="Global setting"
-                    value={entry.batch_max_segments ?? ""}
-                    onChange={(event) =>
-                      update(model.id, { batch_max_segments: event.target.value ? Number(event.target.value) : undefined })
-                    }
-                  />
-                </label>
-                {isCohere && (
-                  <label>
-                    <span>CUDA graphs</span>
-                    <select
-                      value={entry.cohere_cuda_graphs === undefined ? "" : entry.cohere_cuda_graphs ? "on" : "off"}
-                      onChange={(event) =>
-                        update(model.id, {
-                          cohere_cuda_graphs: event.target.value === "" ? undefined : event.target.value === "on",
-                        })
-                      }
-                    >
-                      <option value="">Global setting</option>
-                      <option value="on">On</option>
-                      <option value="off">Off</option>
-                    </select>
-                  </label>
-                )}
-                {model.backend !== "parakeet" && (
-                  <label>
-                    <span>Language without request language</span>
-                    <select
-                      value={entry.transcription_language ?? ""}
-                      onChange={(event) => update(model.id, { transcription_language: event.target.value || undefined })}
-                    >
-                      <option value="">Model profile / global</option>
-                      {languages.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
-                    </select>
-                  </label>
-                )}
-              </div>
-            )}
-          </div>
-        );
-      })}
-      <div className="form-actions button-row">
-        <button
-          type="button"
-          disabled={locked || busy || !dirty || draft.length === 0 || !servedIds.has(draftDefault)}
-          aria-busy={busy || undefined}
-          onClick={() => onApply(draft.map(cleanEntry), draftDefault)}
-        >
-          {busy ? "Applying…" : "Apply served models"}
-        </button>
-        {dirty && (
-          <button
-            type="button"
-            className="secondary-button"
-            disabled={busy}
-            onClick={() => {
-              setDraft(served);
-              setDraftDefault(defaultModel);
-            }}
-          >
-            Discard
-          </button>
-        )}
-      </div>
-    </div>
-  );
-}
-
 // --------------------------------------------------------------------------------------------------- app
 
 export default function App() {
@@ -795,7 +446,8 @@ export default function App() {
   const [loginPassword, setLoginPassword] = useState("");
   const [authBusy, setAuthBusy] = useState(false);
   const [authError, setAuthError] = useState("");
-  const [tab, setTab] = useState<TabId>(tabFromHash);
+  const [tabId, selectTab] = useHashTab(TAB_IDS);
+  const tab = tabId as TabId;
 
   const [pwCurrent, setPwCurrent] = useState("");
   const [pwNew, setPwNew] = useState("");
@@ -850,15 +502,16 @@ export default function App() {
   const [pipelineJsonExpanded, setPipelineJsonExpanded] = useState(false);
   const [modelActionId, setModelActionId] = useState<string | null>(null);
   const [modelActionKind, setModelActionKind] = useState<"refresh" | "download" | "delete" | null>(null);
-  const [selectingModelId, setSelectingModelId] = useState<string | null>(null);
   const [servedBusy, setServedBusy] = useState(false);
+  const [servedDirty, setServedDirty] = useState(false);
   const [benchmarkModel, setBenchmarkModel] = useState("");
   const [pipelineModel, setPipelineModel] = useState("");
   const [historyActions, setHistoryActions] = useState<Record<string, HistoryActionKind>>({});
   const [historyActionErrors, setHistoryActionErrors] = useState<Record<string, string>>({});
   const hasDownloadingModels = managedModels.some((model) => model.status === "downloading");
   const isReady = authState === "ready";
-  const modelSelectRunning = selectingModelId !== null || servedBusy;
+  const modelSelectRunning = servedBusy;
+  const hasLoadingModels = managedModels.some((model) => model.serving_state === "loading");
   // Only served models: the playground and the benchmark never reach a model the server does not serve.
   const servedModelOptions = settingsOptions.models.filter((option) => option.served);
   const activeModelOption = settingsOptions.models.find((option) => option.value === settingsForm.local_model);
@@ -881,33 +534,6 @@ export default function App() {
 
   const perfLatest = usePerfLatest();
   usePerfFeed((signal) => getPerf(signal), isReady);
-
-  // ---- routing ----
-  useEffect(() => {
-    const onHash = () => setTab(tabFromHash());
-    window.addEventListener("hashchange", onHash);
-    return () => window.removeEventListener("hashchange", onHash);
-  }, []);
-
-  function goToTab(next: TabId) {
-    if (window.location.hash !== `#${next}`) {
-      window.location.hash = next;
-    }
-    setTab(next);
-  }
-
-  function onTabKeyDown(event: KeyboardEvent<HTMLButtonElement>) {
-    const index = TABS.findIndex((entry) => entry.id === tab);
-    let next = -1;
-    if (event.key === "ArrowRight") next = (index + 1) % TABS.length;
-    if (event.key === "ArrowLeft") next = (index - 1 + TABS.length) % TABS.length;
-    if (event.key === "Home") next = 0;
-    if (event.key === "End") next = TABS.length - 1;
-    if (next < 0) return;
-    event.preventDefault();
-    goToTab(TABS[next].id);
-    window.requestAnimationFrame(() => document.getElementById(`tab-${TABS[next].id}`)?.focus());
-  }
 
   // ---- session ----
   function resetDashboardState() {
@@ -950,7 +576,6 @@ export default function App() {
       setPipelineJsonExpanded(false);
       setModelActionId(null);
       setModelActionKind(null);
-      setSelectingModelId(null);
       setHistoryActions({});
       setHistoryActionErrors({});
       setPwCurrent("");
@@ -1119,7 +744,8 @@ export default function App() {
       }
     },
     MODEL_STATUS_POLL_MS,
-    isReady && hasDownloadingModels,
+    // Downloads, a running apply and served models that are loading: the Models panel shows their progress.
+    isReady && (hasDownloadingModels || servedBusy || hasLoadingModels),
   );
 
   // ---- auth actions ----
@@ -1349,59 +975,25 @@ export default function App() {
     }
   }
 
-  async function handleDownloadModel(model: ManagedModel) {
-    if (model.status === "ready" && !window.confirm(`Download "${model.label}" again?\n\nThe cached files are fetched once more.`)) {
-      return;
-    }
-    setModelActionId(model.id);
+  async function handleDownloadModel(modelId: string) {
+    const model = managedModels.find((entry) => entry.id === modelId);
+    const label = model?.label ?? modelId;
+    setModelActionId(modelId);
     setModelActionKind("download");
     try {
       // A token typed but not yet saved is sent along; otherwise the server uses the saved one.
-      const response = await downloadModel(model.id, savedCachePath, tokenDraft.trim() || undefined);
+      const response = await downloadModel(modelId, savedCachePath, tokenDraft.trim() || undefined);
       setManagedModels(response.models ?? []);
-      toast.info(`Download of ${model.label} started.`);
+      toast.info(`Download of ${label} started.`);
     } catch (error) {
-      handleApiError(error, `Could not download ${model.label}`);
+      handleApiError(error, `Could not download ${label}`);
     } finally {
       setModelActionId(null);
       setModelActionKind(null);
     }
   }
 
-  async function handleSelectModel(model: ManagedModel) {
-    // Retrying the active model changes no setting, so the form keeps every edit.
-    const hasUnsavedModelEdits = !model.active && dirtyKeys.some((key) => !serviceFields.includes(key));
-    if (
-      hasUnsavedModelEdits
-      && !window.confirm(`Load "${model.label}"?\n\nThe unsaved model settings in the Settings tab are discarded.`)
-    ) {
-      return;
-    }
-
-    setSelectingModelId(model.id);
-    try {
-      const response = await selectModel(model.id);
-      startTransition(() => {
-        // The target's own values replace the model settings, service-wide edits are not tied to a model.
-        applySettings(response, model.active ? "all" : "service");
-      });
-      toast.ok(`${model.label} is loaded.`);
-      await refreshOperationalData();
-    } catch (error) {
-      if (handleApiError(error, `Could not load ${model.label}`)) {
-        return;
-      }
-      // On a failed load the server restored the old selection, the picker has to show what really runs now.
-      try {
-        applySettings(await getSettings(), "all");
-      } catch {
-        // The selection error above is the one the admin needs.
-      }
-    } finally {
-      setSelectingModelId(null);
-    }
-  }
-
+  /** Save and apply of the Models panel. Throws when nothing was applied, so the panel keeps the admin's draft. */
   async function handleApplyServedModels(entries: LoadedModelEntry[], defaultModel: string) {
     setServedBusy(true);
     try {
@@ -1412,43 +1004,37 @@ export default function App() {
       });
       const errors = Object.entries(response.load_errors ?? {});
       if (errors.length > 0) {
-        toast.error(`Not loaded: ${errors.map(([id, error]) => `${id} (${error})`).join("; ")}`);
+        toast.error(`Saved, but not loaded: ${errors.map(([id, error]) => `${id} (${error})`).join("; ")}`);
       } else {
-        toast.ok("Served models applied.");
+        toast.ok("Saved. Added models load, removed ones unload and changed ones reload in the background; the others keep serving.");
       }
       await refreshOperationalData();
     } catch (error) {
-      if (handleApiError(error, "Could not apply the served models")) {
-        return;
+      if (!handleApiError(error, "Could not apply the served models")) {
+        try {
+          applySettings(await getSettings(), "all");
+        } catch {
+          // The apply error above is the one the admin needs.
+        }
       }
-      try {
-        applySettings(await getSettings(), "all");
-      } catch {
-        // The apply error above is the one the admin needs.
-      }
+      throw error;
     } finally {
       setServedBusy(false);
     }
   }
 
-  async function handleDeleteModel(model: ManagedModel) {
-    if (
-      !window.confirm(
-        `Delete cached model "${model.id}"?\n\nIts files are removed from the cache; it must be downloaded again before it can be loaded.`,
-      )
-    ) {
-      return;
-    }
-    setModelActionId(model.id);
+  async function handleDeleteModel(modelId: string) {
+    // The panel has asked for confirmation already.
+    const model = managedModels.find((entry) => entry.id === modelId);
+    const label = model?.label ?? modelId;
+    setModelActionId(modelId);
     setModelActionKind("delete");
     try {
-      const response = await deleteModel(model.id, savedCachePath);
+      const response = await deleteModel(modelId, savedCachePath);
       setManagedModels(response.models ?? []);
-      toast.ok(
-        response.removed ? `Cached files of ${model.label} removed.` : `No cached files of ${model.label} were found.`,
-      );
+      toast.ok(response.removed ? `Cached files of ${label} removed.` : `No cached files of ${label} were found.`);
     } catch (error) {
-      handleApiError(error, `Could not delete ${model.label}`);
+      handleApiError(error, `Could not delete ${label}`);
     } finally {
       setModelActionId(null);
       setModelActionKind(null);
@@ -1657,13 +1243,8 @@ export default function App() {
 
   if (authState === "login") {
     return (
-      <div className="shell login-shell">
+      <AuthFrame service="G3 Whisper" title="G3 Whisper" titleId="login-title">
         <ToastHost />
-        <main className="panel login-panel">
-          <div className="titles">
-            <p className="eyebrow">G3 GPU service · Admin</p>
-            <h1>G3 Whisper</h1>
-          </div>
           <form className="form-stack" onSubmit={handleLogin}>
             <label>
               <span>Username</span>
@@ -1688,8 +1269,7 @@ export default function App() {
               <p className="hint">First start: log in with admin / admin. You must choose a new password right after.</p>
             )}
           </form>
-        </main>
-      </div>
+      </AuthFrame>
     );
   }
 
@@ -1726,22 +1306,16 @@ export default function App() {
 
   if (authState === "change") {
     return (
-      <div className="shell login-shell">
+      <AuthFrame service="G3 Whisper" title="Set a new password" titleId="password-change-title">
         <ToastHost />
-        <main className="panel login-panel">
-          <div className="titles">
-            <p className="eyebrow">G3 GPU service · Admin</p>
-            <h1>Set a new password</h1>
-            <p className="dim">
-              You are logged in as <strong>{currentUser || "admin"}</strong>. Choose a new password to continue.
-            </p>
-          </div>
-          {passwordForm(
-            "Change password",
-            <button type="button" className="ghost-button" onClick={() => void handleLogout()}>Log out</button>,
-          )}
-        </main>
-      </div>
+        <p className="dim">
+          You are logged in as <strong>{currentUser || "admin"}</strong>. Choose a new password to continue.
+        </p>
+        {passwordForm(
+          "Change password",
+          <button type="button" className="ghost-button" onClick={() => void handleLogout()}>Log out</button>,
+        )}
+      </AuthFrame>
     );
   }
 
@@ -1770,23 +1344,22 @@ export default function App() {
       ].filter(Boolean).join(" · ")
     : "Load a model in the Models tab.";
 
-  const serviceGpus = (perfLatest?.gpus ?? []).filter((gpu) => gpu.used_by_service);
-  const gpuChip = perfLatest ? (serviceGpus.length ? serviceGpus.map(gpuTitle).join(", ") : "CPU") : DASH;
+  // Served models: the shared Models panel and the header read the same adapter output.
+  const servedCatalogModels = servedCatalog(managedModels);
+  const servedSavedValue = servedSaved(settingsBaseline.current);
+  const servedModelStates = servedStates(managedModels, settingsBaseline.current, settingsOptions.devices);
+  const servedFieldList = servedFields(settingsBaseline.current, managedModels, settingsOptions);
+  const describeDevice = deviceLabeler(settingsOptions.devices);
+  const cacheEdited = settingsLoaded && settingsForm.local_model_cache_path !== savedCachePath;
 
-  let stateBadge: { text: string; tone: string; title?: string };
-  if (modelSelectRunning) {
-    stateBadge = { text: "Loading", tone: "warn" };
-  } else if (queue && !queue.worker_running) {
-    stateBadge = { text: "Error", tone: "danger", title: queue.last_error ?? "The batch worker is not running." };
-  } else if (!settingsLoaded) {
-    stateBadge = { text: DASH, tone: "plain" };
-  } else if (loadedModelId) {
-    stateBadge = { text: "Ready", tone: "ok" };
-  } else {
-    stateBadge = { text: "Idle · model unloaded", tone: "plain" };
+  const gpuChip = gpuChipText(perfLatest);
+  let stateBadge = servedStateBadge(settingsLoaded ? servedModelStates : null, modelSelectRunning);
+  if (queue && !queue.worker_running) {
+    // The batch worker serves every model: without it nothing runs, whatever the models say.
+    stateBadge = { tone: "danger", label: "Error", title: queue.last_error ?? "The batch worker is not running." };
   }
+  const modelsChip = settingsLoaded ? servedModelsChip(servedSavedValue, servedCatalogModels, servedModelStates) : null;
 
-  const keyCount = apiKeys?.length ?? 0;
   const apiKeyRows = (apiKeys ?? []).map((key) => ({
     id: key.id,
     alias: key.alias,
@@ -1846,48 +1419,24 @@ export default function App() {
   return (
     <div className="shell">
       <ToastHost />
-      <header className="app-header">
-        <div className="titles">
-          <p className="eyebrow">G3 GPU service · Admin</p>
-          <h1>G3 Whisper</h1>
-          <div className="status-strip">
-            <span className={`badge ${stateBadge.tone}`} title={stateBadge.title}>{stateBadge.text}</span>
-            <Chip label="Model" title={loadedModelId ?? undefined}>{loadedModelLabel}</Chip>
-            <Chip label="GPU">{gpuChip}</Chip>
-            <Chip label="API" title="Show the API keys" onClick={() => goToTab("api-keys")}>
-              {apiKeys === null ? DASH : keyCount > 0 ? (
-                <span className="badge ok">Protected</span>
-              ) : (
-                <span className="badge warn">Open</span>
-              )}
-            </Chip>
-          </div>
-        </div>
-        <div className="actions">
-          <a className="button-link ghost" href="/docs" target="_blank" rel="noreferrer">API docs</a>
-          <button type="button" className="ghost-button" onClick={() => void handleLogout()}>Log out</button>
-        </div>
-      </header>
+      <AdminHeader
+        service="G3 Whisper"
+        state={stateBadge}
+        models={modelsChip}
+        gpu={gpuChip}
+        apiKeyCount={apiKeys === null ? null : apiKeys.length}
+        onLogout={() => void handleLogout()}
+      />
 
-      <nav className="tab-bar" role="tablist" aria-label="Sections">
-        {TABS.map((entry) => (
-          <button
-            key={entry.id}
-            id={`tab-${entry.id}`}
-            type="button"
-            role="tab"
-            className="tab-button"
-            aria-selected={tab === entry.id}
-            aria-controls={`panel-${entry.id}`}
-            tabIndex={tab === entry.id ? 0 : -1}
-            onClick={() => goToTab(entry.id)}
-            onKeyDown={onTabKeyDown}
-          >
-            {entry.label}
-            {entry.id === "settings" && dirtyCount > 0 && <span className="tab-dot" aria-label="unsaved changes" />}
-          </button>
-        ))}
-      </nav>
+      <TabBar
+        tabs={TABS.map((entry) => ({
+          id: entry.id,
+          label: entry.label,
+          dirty: (entry.id === "settings" && dirtyCount > 0) || (entry.id === "models" && servedDirty),
+        }))}
+        active={tab}
+        onSelect={selectTab}
+      />
 
       <main role="tabpanel" id={`panel-${tab}`} aria-labelledby={`tab-${tab}`} className="tab-panel">
         {/* ------------------------------------------------------------------------------ Dashboard */}
@@ -1897,7 +1446,7 @@ export default function App() {
               <Card label="Model" value={loadedModelLabel} title={loadedModelId ?? undefined} sub={loadedModelSub} />
               <Card
                 label="State"
-                value={<span className={`badge ${stateBadge.tone}`} title={stateBadge.title}>{stateBadge.text}</span>}
+                value={<span className={`badge ${stateBadge.tone}`} title={stateBadge.title}>{stateBadge.label}</span>}
                 sub={queue ? `Queue: ${formatValue(queuedChunks)} chunk${queuedChunks === 1 ? "" : "s"}` : DASH}
               />
               <Card
@@ -2459,139 +2008,55 @@ export default function App() {
         {/* ------------------------------------------------------------------------------ Models */}
         {tab === "models" && (
           <>
-            <section className="panel" aria-labelledby="picker-title">
-              <div className="panel-head">
-                <h2 id="picker-title">Active model</h2>
-                <span className="dim">Loaded: <strong>{loadedModelLabel}</strong>{loadedModelId ? ` · ${loadedModelSub}` : ""}</span>
-                <p className="hint">
-                  The active model is the default of the served models. Load switches it right away (it takes the old
-                  default's place among the served models) and brings that model's saved settings along; presets and
-                  settings in the Settings tab always belong to the active model.
-                </p>
+            {!settingsLoaded && !settingsError && <div className="state"><span className="spinner" />Loading models…</div>}
+            {settingsError && (
+              <div className="banner danger" role="alert">
+                <span>Could not load the models: {settingsError}</span>
+                <button type="button" className="secondary-button small-button" onClick={() => void loadSettings()}>Retry</button>
               </div>
-              <ModelPicker
-                models={managedModels}
-                locked={modelSelectRunning || saveBusy}
-                selectingModelId={selectingModelId}
-                startingDownloadId={modelActionKind === "download" ? modelActionId : null}
-                onLoad={(model) => void handleSelectModel(model)}
-                onDownload={(model) => void handleDownloadModel(model)}
-              />
-            </section>
-
-            <section className="panel" aria-labelledby="served-title">
-              <div className="panel-head">
-                <h2 id="served-title">Served models</h2>
-                <p className="hint">
-                  Only the server decides what is loaded: clients can use exactly the models ticked here (GET /v1/models
-                  lists them, default first) and never load another one. Requests without a model (or with whisper-1) use
-                  the default, whatever language they name; a client picks another served model by its id
-                  (v1 <code>model</code>, v2 <code>request.model</code>). Overrides apply to one model only; blank fields use the global settings. Applying loads added
-                  models, unloads removed ones and reloads only models whose load values changed.
-                </p>
-              </div>
-              <ServedModelsEditor
-                models={managedModels}
-                served={settingsBaseline.current.loaded_models ?? []}
-                defaultModel={settingsBaseline.current.local_model}
-                devices={settingsOptions.devices}
-                precisions={settingsOptions.precisions}
-                languages={settingsOptions.languages}
-                locked={modelSelectRunning || saveBusy}
+            )}
+            {settingsLoaded && (
+              <ServedModelsPanel
+                idPrefix="whisper-served"
+                intro={
+                  <>
+                    <p>
+                      Only the server decides what is loaded: clients use exactly the Loaded models (GET /v1/models lists
+                      them, default first) and never load another one. Requests without a model (or with whisper-1) use the
+                      Default, whatever language they name; a client picks another loaded model by its id
+                      (v1 <code>model</code>, v2 <code>request.model</code>). The Default is the active model: presets and
+                      settings in the Settings tab belong to it.
+                    </p>
+                    <p>
+                      Downloads and deletes use the saved cache path{" "}
+                      <span className="mono">{savedCachePath || "(default Hugging Face cache)"}</span>. Sizes on disk are
+                      measured; the others (~) are estimates.
+                      {cacheEdited ? " The cache path has unsaved changes in Settings; save them to use the new path here." : ""}
+                    </p>
+                  </>
+                }
+                catalog={servedCatalogModels}
+                saved={servedSavedValue}
+                states={servedModelStates}
+                fields={servedFieldList}
+                deviceLabel={describeDevice}
                 busy={servedBusy}
-                onApply={(entries, defaultModel) => void handleApplyServedModels(entries, defaultModel)}
+                locked={saveBusy}
+                actionBusy={
+                  modelActionId && modelActionId !== "__refresh__" && (modelActionKind === "download" || modelActionKind === "delete")
+                    ? { id: modelActionId, kind: modelActionKind }
+                    : null
+                }
+                onApply={(entries: ServedEntry[], defaultModel: string) =>
+                  handleApplyServedModels(toLoadedModels(entries), defaultModel)
+                }
+                onDownload={(id) => void handleDownloadModel(id)}
+                onDelete={(id) => void handleDeleteModel(id)}
+                onRefresh={() => void handleRefreshModels()}
+                refreshing={modelActionId === "__refresh__"}
+                onDirtyChange={setServedDirty}
               />
-            </section>
-
-            <section className="panel" aria-labelledby="cache-title">
-              <div className="panel-head">
-                <h2 id="cache-title">Model cache</h2>
-                <button
-                  type="button"
-                  className="secondary-button"
-                  onClick={() => void handleRefreshModels()}
-                  disabled={modelActionId === "__refresh__"}
-                  aria-busy={modelActionId === "__refresh__" || undefined}
-                >
-                  {modelActionId === "__refresh__" ? "Refreshing…" : "Refresh"}
-                </button>
-                <p className="hint">
-                  Downloads and deletes use the saved cache path <span className="mono">{savedCachePath || "(default Hugging Face cache)"}</span>.
-                  Sizes on disk are measured; the others are estimates. The active model cannot be deleted; load another one first.
-                </p>
-              </div>
-
-              <div className="table-wrap">
-                <table>
-                  <thead>
-                    <tr>
-                      <th>Model</th>
-                      <th>Backend</th>
-                      <th className="num">Size</th>
-                      <th>Status</th>
-                      <th>Path</th>
-                      <th className="actions"><span className="sr-only">Actions</span></th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {managedModels.length === 0 && (
-                      <tr>
-                        <td colSpan={6} className="empty">No model list yet. Use Refresh, or check the cache path in Settings.</td>
-                      </tr>
-                    )}
-                    {managedModels.map((model) => {
-                      const rowBusy = modelActionId === model.id;
-                      const isDownloading = model.status === "downloading";
-                      const canDelete = Boolean(model.cache_path) && !model.active && !modelSelectRunning;
-                      const status = modelStatusBadge(model.status);
-                      return (
-                        <tr key={model.id}>
-                          <td>
-                            <strong>{model.label}</strong>
-                            {model.active && <> <span className="badge accent">Active</span></>}
-                            <span className="cell-sub mono">{model.id}</span>
-                          </td>
-                          <td className="nowrap">{formatBackendLabel(model.backend)}</td>
-                          <td className="num nowrap">{formatModelSize(model)}</td>
-                          <td>
-                            <span className={`badge ${status.tone}`}>{status.text}</span>
-                            {model.error && <span className="cell-sub field-error">{model.error}</span>}
-                          </td>
-                          <td className="path-cell"><span className="mono">{resolveModelPath(model)}</span></td>
-                          <td className="actions">
-                            <button
-                              type="button"
-                              className="secondary-button"
-                              onClick={() => void handleDownloadModel(model)}
-                              disabled={isDownloading || rowBusy}
-                              aria-busy={isDownloading || (rowBusy && modelActionKind === "download") || undefined}
-                            >
-                              {isDownloading
-                                ? "Downloading…"
-                                : rowBusy && modelActionKind === "download"
-                                  ? "Starting…"
-                                  : model.status === "ready"
-                                    ? "Download again"
-                                    : "Download"}
-                            </button>
-                            <button
-                              type="button"
-                              className="danger-button"
-                              onClick={() => void handleDeleteModel(model)}
-                              disabled={!canDelete || isDownloading || rowBusy}
-                              aria-busy={(rowBusy && modelActionKind === "delete") || undefined}
-                              title={model.active ? "The active model cannot be deleted." : undefined}
-                            >
-                              {rowBusy && modelActionKind === "delete" ? "Deleting…" : "Delete"}
-                            </button>
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
-            </section>
+            )}
           </>
         )}
 
@@ -2682,7 +2147,10 @@ export default function App() {
                 <section className="panel" aria-labelledby="model-settings-title">
                   <div className="panel-head">
                     <h2 id="model-settings-title">Model settings</h2>
-                    <p className="hint">Settings of {activeModelOption?.label ?? "the active model"}. Each model keeps its own values.</p>
+                    <p className="hint">
+                      Settings of {activeModelOption?.label ?? "the active model"}, the Default model (the active model;
+                      choose it on the Models tab). Each model keeps its own values; per-model overrides are on the Models tab.
+                    </p>
                   </div>
                   <div className="form-grid">
                     {activeModelFields.includes("local_gpu_device") && (

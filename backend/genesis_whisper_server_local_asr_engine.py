@@ -56,6 +56,8 @@ LOCAL_ASR_LOAD_ERRORS: Dict[str, str] = {}
 # the global GPU lock and stall the other served models. Admin loads always try.
 LOAD_RETRY_BACKOFF_SECONDS = 60.0
 _LOAD_FAILED_AT: Dict[str, Tuple[Tuple[Any, ...], float]] = {}
+# Models whose load is running right now (admin "loading" state). Written under model_load_lock, read without it.
+_LOADING_MODELS: set[str] = set()
 # bf16 (and fp8's bf16 compute) needs compute capability 8.0 (Ampere) or newer.
 BF16_MIN_COMPUTE_CAPABILITY = (8, 0)
 
@@ -525,6 +527,11 @@ def _store_local_model_components(
     }
 
 
+def is_local_model_loading(model_id: str) -> bool:
+    """Whether a load of model_id is running right now (its weights are on their way into its slot)."""
+    return migrate_legacy_model_id(model_id) in _LOADING_MODELS
+
+
 def get_last_local_asr_load_error(model_id: Optional[str] = None) -> Optional[str]:
     """The last load error (of model_id when given; None once that model loaded)."""
     if model_id is not None:
@@ -667,125 +674,148 @@ def load_local_asr_model(
 
         # Only this model's own slot is replaced; other resident models keep serving.
         _unload_slot(model_id)
-
-        print(
-            f"[INFO] Lade lokales ASR-Modell: '{model_id}' (Backend: {model_backend}) auf Geraet '{device_selection}' mit Precision '{normalized_precision}' und Cache-Pfad: '{cache_path or 'Standard'}'...",
-            file=sys.stderr,
-        )
-        huggingface_token: Optional[str] = None
+        _LOADING_MODELS.add(model_id)
         try:
-            use_gpu, target_device, torch_dtype, attn_implementation = _prepare_model_loading_options(device_selection, normalized_precision)
-            resolved_cache_path = resolve_local_model_cache_path(cache_path)
-            huggingface_token = _resolve_huggingface_token()
-            uses_bnb_quantization = _uses_bitsandbytes_quantization(normalized_precision)
-            compiled = False
-
-            if resolved_cache_path:
-                os.makedirs(resolved_cache_path, exist_ok=True)
-            if uses_parakeet_backend(model_id):
-                # ONNX weights run in onnxruntime: precision and bitsandbytes settings do not apply.
-                model = _load_parakeet_model(model_id, use_gpu, resolved_cache_path, huggingface_token, allow_download)
-                _store_local_model_components(model_id, model, None, target_identifier, model_backend)
-                LAST_LOCAL_ASR_LOAD_ERROR = None
-                LOCAL_ASR_LOAD_ERRORS.pop(model_id, None)
-                _LOAD_FAILED_AT.pop(model_id, None)
-                print(
-                    f"[INFO] Modell '{model_id}' erfolgreich geladen (onnx-asr, {'CUDA' if use_gpu else 'CPU'}).",
-                    file=sys.stderr,
-                )
-                return True
-            if uses_cohere_v2_backend(model_id):
-                pretrained_source, pretrained_args = _resolve_cohere_pretrained_source(
-                    model_id,
-                    resolved_cache_path,
-                    huggingface_token,
-                    allow_download,
-                )
-            else:
-                pretrained_source, pretrained_args = _resolve_local_pretrained_source(model_id, resolved_cache_path)
-                if not allow_download:
-                    # Resolve from the cache only: a missing model fails here instead of downloading.
-                    pretrained_args = {**pretrained_args, "local_files_only": True}
-            pretrained_args = _with_huggingface_token(pretrained_args, huggingface_token)
-
-            if uses_cohere_v2_backend(model_id):
-                # Native transformers class (CohereAsrV2ForConditionalGeneration), sdpa attention.
-                processor = AutoProcessor.from_pretrained(pretrained_source, **pretrained_args)
-                model_kwargs = _build_model_kwargs(
-                    normalized_precision,
-                    use_gpu,
-                    target_device,
-                    torch_dtype,
-                    attn_implementation,
-                )
-                model = AutoModelForSpeechSeq2Seq.from_pretrained(
-                    pretrained_source,
-                    **model_kwargs,
-                    **pretrained_args,
-                )
-            else:
-                processor = WhisperProcessor.from_pretrained(pretrained_source, **pretrained_args)
-                model_kwargs = _build_model_kwargs(
-                    normalized_precision,
-                    use_gpu,
-                    target_device,
-                    torch_dtype,
-                    attn_implementation,
-                )
-                model = WhisperForConditionalGeneration.from_pretrained(
-                    pretrained_source,
-                    **model_kwargs,
-                    **pretrained_args,
-                )
-                if target_device != "cpu" and not uses_bnb_quantization:
-                    model.to(target_device)
-                if not uses_bnb_quantization:
-                    uncompiled_model = model
-                    model = _maybe_compile_whisper_model(model, use_gpu)
-                    compiled = model is not uncompiled_model
-
-            model.eval()
-            if uses_cohere_v2_backend(model_id) and target_device != "cpu" and not uses_bnb_quantization:
-                model.to(target_device)
-            model_device, _ = _get_model_device_and_dtype(model)
-            if not use_gpu and model_device.type != "cpu":
-                model.to("cpu")
-            cohere_graphs = None
-            if uses_cohere_v2_backend(model_id):
-                # Every call passes max_new_tokens (at most 374); the snapshot's max_length=512 only made
-                # transformers warn about both being set on each batch.
-                if getattr(model, "generation_config", None) is not None:
-                    model.generation_config.max_length = None
-                if not uses_bnb_quantization:
-                    cohere_graphs = _install_cohere_v2_graphs(model, processor, cohere_cuda_graphs)
-
-            _store_local_model_components(
-                model_id, model, processor, target_identifier, model_backend, cohere_graphs, compiled
+            return _load_into_slot(
+                model_id, device_selection, cache_path, normalized_precision, target_identifier, model_backend,
+                cohere_cuda_graphs=cohere_cuda_graphs, allow_download=allow_download,
             )
+        finally:
+            _LOADING_MODELS.discard(model_id)
+
+
+def _load_into_slot(
+    model_id: str,
+    device_selection: str,
+    cache_path: str,
+    normalized_precision: str,
+    target_identifier: Tuple[Any, ...],
+    model_backend: str,
+    *,
+    cohere_cuda_graphs: Optional[bool],
+    allow_download: bool,
+) -> bool:
+    """The load itself (caller holds model_load_lock and marks the model as loading)."""
+    global LAST_LOCAL_ASR_LOAD_ERROR
+
+    print(
+        f"[INFO] Lade lokales ASR-Modell: '{model_id}' (Backend: {model_backend}) auf Geraet '{device_selection}' mit Precision '{normalized_precision}' und Cache-Pfad: '{cache_path or 'Standard'}'...",
+        file=sys.stderr,
+    )
+    huggingface_token: Optional[str] = None
+    try:
+        use_gpu, target_device, torch_dtype, attn_implementation = _prepare_model_loading_options(device_selection, normalized_precision)
+        resolved_cache_path = resolve_local_model_cache_path(cache_path)
+        huggingface_token = _resolve_huggingface_token()
+        uses_bnb_quantization = _uses_bitsandbytes_quantization(normalized_precision)
+        compiled = False
+
+        if resolved_cache_path:
+            os.makedirs(resolved_cache_path, exist_ok=True)
+        if uses_parakeet_backend(model_id):
+            # ONNX weights run in onnxruntime: precision and bitsandbytes settings do not apply.
+            model = _load_parakeet_model(model_id, use_gpu, resolved_cache_path, huggingface_token, allow_download)
+            _store_local_model_components(model_id, model, None, target_identifier, model_backend)
             LAST_LOCAL_ASR_LOAD_ERROR = None
             LOCAL_ASR_LOAD_ERRORS.pop(model_id, None)
             _LOAD_FAILED_AT.pop(model_id, None)
-            model_device, _ = _get_model_device_and_dtype(model)
-            print(f"[INFO] Modell '{model_id}' erfolgreich auf '{str(model_device)}' geladen.", file=sys.stderr)
+            print(
+                f"[INFO] Modell '{model_id}' erfolgreich geladen (onnx-asr, {'CUDA' if use_gpu else 'CPU'}).",
+                file=sys.stderr,
+            )
             return True
-        except Exception as exc:
-            formatted_error = _format_model_load_error(model_id, exc, token_present=bool(huggingface_token))
-            LAST_LOCAL_ASR_LOAD_ERROR = f"{type(exc).__name__}: {formatted_error}"
-            LOCAL_ASR_LOAD_ERRORS[model_id] = LAST_LOCAL_ASR_LOAD_ERROR
-            _LOAD_FAILED_AT[model_id] = (target_identifier, time.monotonic())
-            if _is_authentication_error(exc):
-                # Expected, actionable misconfiguration: log a concise hint and
-                # skip the full traceback so it does not flood the console.
-                print(
-                    f"[FEHLER] Zugriff auf Modell '{model_id}' verweigert (Hugging Face Gated/401): {formatted_error}",
-                    file=sys.stderr,
-                )
-            else:
-                print(f"[FEHLER] Kritisches Problem beim Laden des Modells '{model_id}': {formatted_error}", file=sys.stderr)
-                traceback.print_exc()
-            # A half-loaded model (weights moved, graphs failed) must not stay referenced; others are untouched.
-            _unload_slot(model_id)
-            return False
+        if uses_cohere_v2_backend(model_id):
+            pretrained_source, pretrained_args = _resolve_cohere_pretrained_source(
+                model_id,
+                resolved_cache_path,
+                huggingface_token,
+                allow_download,
+            )
+        else:
+            pretrained_source, pretrained_args = _resolve_local_pretrained_source(model_id, resolved_cache_path)
+            if not allow_download:
+                # Resolve from the cache only: a missing model fails here instead of downloading.
+                pretrained_args = {**pretrained_args, "local_files_only": True}
+        pretrained_args = _with_huggingface_token(pretrained_args, huggingface_token)
+
+        if uses_cohere_v2_backend(model_id):
+            # Native transformers class (CohereAsrV2ForConditionalGeneration), sdpa attention.
+            processor = AutoProcessor.from_pretrained(pretrained_source, **pretrained_args)
+            model_kwargs = _build_model_kwargs(
+                normalized_precision,
+                use_gpu,
+                target_device,
+                torch_dtype,
+                attn_implementation,
+            )
+            model = AutoModelForSpeechSeq2Seq.from_pretrained(
+                pretrained_source,
+                **model_kwargs,
+                **pretrained_args,
+            )
+        else:
+            processor = WhisperProcessor.from_pretrained(pretrained_source, **pretrained_args)
+            model_kwargs = _build_model_kwargs(
+                normalized_precision,
+                use_gpu,
+                target_device,
+                torch_dtype,
+                attn_implementation,
+            )
+            model = WhisperForConditionalGeneration.from_pretrained(
+                pretrained_source,
+                **model_kwargs,
+                **pretrained_args,
+            )
+            if target_device != "cpu" and not uses_bnb_quantization:
+                model.to(target_device)
+            if not uses_bnb_quantization:
+                uncompiled_model = model
+                model = _maybe_compile_whisper_model(model, use_gpu)
+                compiled = model is not uncompiled_model
+
+        model.eval()
+        if uses_cohere_v2_backend(model_id) and target_device != "cpu" and not uses_bnb_quantization:
+            model.to(target_device)
+        model_device, _ = _get_model_device_and_dtype(model)
+        if not use_gpu and model_device.type != "cpu":
+            model.to("cpu")
+        cohere_graphs = None
+        if uses_cohere_v2_backend(model_id):
+            # Every call passes max_new_tokens (at most 374); the snapshot's max_length=512 only made
+            # transformers warn about both being set on each batch.
+            if getattr(model, "generation_config", None) is not None:
+                model.generation_config.max_length = None
+            if not uses_bnb_quantization:
+                cohere_graphs = _install_cohere_v2_graphs(model, processor, cohere_cuda_graphs)
+
+        _store_local_model_components(
+            model_id, model, processor, target_identifier, model_backend, cohere_graphs, compiled
+        )
+        LAST_LOCAL_ASR_LOAD_ERROR = None
+        LOCAL_ASR_LOAD_ERRORS.pop(model_id, None)
+        _LOAD_FAILED_AT.pop(model_id, None)
+        model_device, _ = _get_model_device_and_dtype(model)
+        print(f"[INFO] Modell '{model_id}' erfolgreich auf '{str(model_device)}' geladen.", file=sys.stderr)
+        return True
+    except Exception as exc:
+        formatted_error = _format_model_load_error(model_id, exc, token_present=bool(huggingface_token))
+        LAST_LOCAL_ASR_LOAD_ERROR = f"{type(exc).__name__}: {formatted_error}"
+        LOCAL_ASR_LOAD_ERRORS[model_id] = LAST_LOCAL_ASR_LOAD_ERROR
+        _LOAD_FAILED_AT[model_id] = (target_identifier, time.monotonic())
+        if _is_authentication_error(exc):
+            # Expected, actionable misconfiguration: log a concise hint and
+            # skip the full traceback so it does not flood the console.
+            print(
+                f"[FEHLER] Zugriff auf Modell '{model_id}' verweigert (Hugging Face Gated/401): {formatted_error}",
+                file=sys.stderr,
+            )
+        else:
+            print(f"[FEHLER] Kritisches Problem beim Laden des Modells '{model_id}': {formatted_error}", file=sys.stderr)
+            traceback.print_exc()
+        # A half-loaded model (weights moved, graphs failed) must not stay referenced; others are untouched.
+        _unload_slot(model_id)
+        return False
 
 
 def _register_parakeet_cuda_libraries() -> None:

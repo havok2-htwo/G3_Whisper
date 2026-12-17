@@ -362,6 +362,23 @@ class RequestPathLoadTests(_PublicCase):
             self.assertFalse(engine.load_local_asr_model(COHERE_V2_MODEL_ID, "cpu", "", "bf16", admin=True))
         self.assertEqual(seen, [False, True])
 
+    def test_a_model_counts_as_loading_only_while_its_load_runs(self) -> None:
+        engine = self.engine
+        during = []
+
+        def prepare(*_args):
+            during.append(engine.is_local_model_loading(WHISPER_TURBO))
+            raise RuntimeError("CUDA out of memory")
+
+        with mock.patch.object(engine, "_prepare_model_loading_options", side_effect=prepare), mock.patch.dict(
+            loaded_asr_models, {}, clear=True
+        ):
+            self.assertFalse(engine.is_local_model_loading(WHISPER_TURBO))
+            self.assertFalse(engine.load_local_asr_model(WHISPER_TURBO, "cuda:1", "", "fp16", admin=True))
+        self.assertEqual(during, [True])
+        # A failed load is no longer loading (the admin sees "failed").
+        self.assertFalse(engine.is_local_model_loading(WHISPER_TURBO))
+
     def test_a_failed_request_load_is_not_retried_at_once_but_an_admin_load_is(self) -> None:
         engine = self.engine
         clock = [1000.0]
@@ -615,6 +632,32 @@ class AdminApplyTests(_AdminCase):
         self.assertEqual(rows[WHISPER_TURBO]["serving_state"], "failed")
         self.assertEqual(rows[COHERE_V2_MODEL_ID]["serving_state"], "resident")
         self.assertIn(COHERE_V2_MODEL_ID, admin.loaded_asr_models)
+
+    def test_a_model_whose_load_is_running_reports_loading(self) -> None:
+        self.put([{"id": COHERE_V2_MODEL_ID}, {"id": WHISPER_TURBO}])
+        with mock.patch.object(admin, "is_local_model_loading", side_effect=lambda model_id: model_id == WHISPER_TURBO):
+            rows = {row["id"]: row for row in self.client.get("/api/admin/models").json()["models"]}
+        self.assertEqual(rows[WHISPER_TURBO]["serving_state"], "loading")
+        self.assertEqual(rows[COHERE_V2_MODEL_ID]["serving_state"], "resident")
+        # Not served: no state, even while something loads.
+        self.assertIsNone(rows[WHISPER_TINY]["serving_state"])
+
+    def test_a_resident_torch_model_reports_its_real_precision(self) -> None:
+        import torch
+
+        # bf16 asked on a card without bf16: the weights are float16, the setting stays bf16.
+        weights = torch.nn.Linear(4, 4).to(torch.float16)
+        admin.loaded_asr_models[COHERE_V2_MODEL_ID] = {
+            "model": weights,
+            "model_identifier": (COHERE_V2_MODEL_ID, "cuda:1", "cache", "bf16"),
+        }
+        rows = {row["id"]: row for row in self.client.get("/api/admin/models").json()["models"]}
+        self.assertEqual(rows[COHERE_V2_MODEL_ID]["precision"], "float16")
+        self.assertEqual(rows[COHERE_V2_MODEL_ID]["requested_precision"], "bf16")
+        self.assertEqual(rows[COHERE_V2_MODEL_ID]["weights_mb"], round((16 + 4) * 2 / (1024 * 1024), 1))
+        # Not resident: no precision.
+        self.assertIsNone(rows[WHISPER_TURBO]["precision"])
+        self.assertIsNone(rows[WHISPER_TURBO]["requested_precision"])
 
     def test_a_new_default_brings_its_values_and_keeps_both_resident(self) -> None:
         self.put([{"id": COHERE_V2_MODEL_ID}, {"id": WHISPER_TURBO}])
