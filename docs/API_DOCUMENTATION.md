@@ -80,14 +80,22 @@ cluster's `embedding_status` and adds a `KNOWN_SPEAKER_IMPERFECT_CLUSTER` warnin
 (with `speaker_id`, `diarization_speaker_id`, `status`) so the audio-quality caveat
 remains visible.
 
+The request JSON accepts an optional top-level `model`: the id (any case, or the short name after the `/`) of one of
+the models this server serves (`GET /v2/capabilities` `models[].id`). Without it the server's default model runs,
+whatever `language` the request names; there is no routing by language. A model that is not served is
+`422 MODEL_NOT_LOADED` with `error.details.loaded_models` (the served ids, default first) and is never loaded by the
+request. Genesis3 and older clients send no `model` and keep getting the default model.
+
 The request JSON accepts an optional top-level `language`. Accepted values are
 `auto` plus the ISO 639-1 codes
 
 `ar`, `de`, `el`, `en`, `es`, `fr`, `it`, `ja`, `ko`, `nl`, `pl`, `pt`, `vi`, `zh`
 
 which are exactly the 14 languages Cohere Transcribe 2.0 has a language token
-for. On Whisper backends `auto` enables Whisper's own detection; Parakeet
-ignores the language.
+for, plus `uk` for Whisper and Parakeet models. The language must be one the model
+the request runs on can do (`models[].languages` of `GET /v2/capabilities`):
+`uk` on Cohere Transcribe 2.0 is `422 INVALID_REQUEST`, as before. On Whisper
+backends `auto` enables Whisper's own detection; Parakeet ignores the language.
 Note that Cohere treats the language as a decoder prompt prior, not a hard
 constraint: clearly spoken passages in another supported language may still be
 transcribed in that language (relevant for code-switched meetings).
@@ -763,7 +771,7 @@ Relevant status codes:
 - `400`: missing multipart parts, invalid JSON, or audio decode failure
 - `401`: missing/invalid Whisper client API key after public API protection is enabled
 - `413`: `request` JSON exceeds 16 MiB
-- `422`: invalid schema/mode, IDs, counts, profile vectors, or insufficient usable speech
+- `422`: invalid schema/mode, IDs, counts, profile vectors, or insufficient usable speech; `MODEL_NOT_LOADED` for a `request.model` this server does not serve (`details.loaded_models` lists the served ids)
 - `503`: a required local model is unavailable (`MODEL_UNAVAILABLE`, `retryable: false`); for a `diarization` request also when no seg-3.0 checkpoint can be loaded
 - `500`: unexpected local processing failure
 
@@ -811,6 +819,24 @@ Response shape:
     "backend": "cohere_transcribe_v2",
     "loaded": true
   },
+  "models": [
+    {
+      "id": "CohereLabs/cohere-transcribe-2.0",
+      "label": "Cohere Transcribe 2.0 (2B)",
+      "backend": "cohere_transcribe_v2",
+      "loaded": true,
+      "default": true,
+      "languages": ["de", "en", "fr", "it", "es", "pt", "el", "nl", "pl", "ar", "vi", "zh", "ja", "ko"]
+    },
+    {
+      "id": "openai/whisper-large-v3-turbo",
+      "label": "Whisper Large v3 Turbo",
+      "backend": "whisper",
+      "loaded": true,
+      "default": false,
+      "languages": ["de", "en", "fr", "it", "es", "pt", "el", "nl", "pl", "ar", "vi", "zh", "ja", "ko", "uk"]
+    }
+  ],
   "language": {
     "configured": "auto",
     "effective": "auto",
@@ -828,11 +854,12 @@ Response shape:
 
 Notes:
 
-- `model` is the admin's selection. `loaded` is false while another model or no model is resident, the next request then loads it.
+- `model` is the default model (what every request without `request.model` runs on). `loaded` is false while it is not resident (still loading, failed load); the next request then loads it.
+- `models` lists every served model (`loaded_models`), the default first with `default: true`. `loaded` is whether it is resident now, `languages` the explicit languages it can transcribe. A client may send one of these ids as `request.model`; no other model is ever loaded for a request.
 - `language.effective` is the language the model runs with, always the configured value: `auto` stays `auto` on every model (Whisper and Cohere 2.0 identify the language themselves, with Cohere's language detection on or off). `de` is only the fallback of Cohere's language labels when detection is on but cannot run.
 - `language.detection` describes the Cohere language detection: the admin switch, the detecting model (Cohere 2.0 itself) and whether it is resident, i.e. whether Cohere 2.0 is the loaded ASR model.
 - `language.applied` is false on Parakeet: that engine detects the language itself and ignores the setting and a v2 `language`.
-- `language.options` is the global list `POST /v2/audio/process` validates against, it does not change with the model.
+- `language.options` is `auto` plus the languages of the default model, i.e. what a request without `request.model` may send (with Cohere 2.0 as default the same list as before). The lists of the other served models are in `models[].languages`.
 - `diarization.configured`: ein seg-3.0-Checkpoint ist vorhanden und sein letzter Ladeversuch ist nicht gescheitert (sonst antwortet der Modus `diarization` mit `503 MODEL_UNAVAILABLE`).
 - `diarization.engine` ist immer `local` (seg-3.0 + ReDimNet2 im Prozess); das Feld bleibt fuer Clients, die es lesen. Der fruehere Wert `dia` (externer G3_DIA-Server) kommt nicht mehr vor. `model` ist `g3-whisper/seg3-redimnet2-v4`.
 - `speaker_turns` (siehe [`transcript` mit `speaker_turns`](#transcript-mit-speaker_turns-live-sprecher)): `supported: true` nur bei `speaker_turns_enabled`, nutzbarem seg-3.0-Checkpoint und lokal vorhandenem MMS_FA-Checkpoint (`<torch-hub>/checkpoints/model.pt`, fuer die Wortzeiten), sonst `{ "supported": false }`. Die Abfrage prueft nur Dateien, laedt kein Modell und wartet nie auf ein laufendes Laden.
@@ -956,10 +983,11 @@ Purpose:
 
 Behavior:
 
-- returns the currently active local model as the first entry; clients store `data[0].id`, so this order is a contract
-- also returns the alias `whisper-1`
-- needs no API key
-- reports only ids; backend, language and load state are on `GET /v2/capabilities`
+- returns exactly the served models (`loaded_models`), the default model first with `"default": true`; clients store `data[0].id`, so this order is a contract
+- `loaded` is whether the model is resident right now (false while it loads or after a failed load); a served model is always listed
+- also returns the alias `whisper-1` last (`alias_of` = the default model)
+- gated like the transcription routes (open while no client API key exists)
+- backend and languages per model are on `GET /v2/capabilities` (`models`)
 
 Example response:
 
@@ -971,13 +999,18 @@ Example response:
       "id": "openai/whisper-large-v3-turbo",
       "object": "model",
       "created": 1760000000,
-      "owned_by": "genesis"
+      "owned_by": "genesis",
+      "default": true,
+      "loaded": true
     },
     {
       "id": "whisper-1",
       "object": "model",
       "created": 1760000000,
-      "owned_by": "genesis"
+      "owned_by": "genesis",
+      "default": false,
+      "loaded": true,
+      "alias_of": "openai/whisper-large-v3-turbo"
     }
   ]
 }
@@ -1005,9 +1038,12 @@ Accepted form fields:
 Compatibility notes:
 
 - internally this route calls the native transcription path with `engine=local` and `voice_ident=false`
-- it always uses the active local server model
+- `model` picks one of the served models: empty or `whisper-1` = the default model; a served model's id (any case), its short name after the `/` or its catalog label = that model, run with that model's own settings
+- any other `model` is `404` and loads nothing:
+  `{"error": {"code": "model_not_loaded", "message": "model 'X' is not loaded on this server", "type": "invalid_request_error", "param": "model", "loaded_models": [...]}}`.
+  With the admin setting `unknown_model_fallback` a name that is no catalog model at all (a client's own default name) runs on the default model instead; a catalog model that is not served is always `404`
 - `response_format` affects the response body
-- `model`, `language`, `prompt`, and `temperature` are currently accepted for compatibility but are not applied independently from the saved server settings yet
+- `language`, `prompt`, and `temperature` are accepted for compatibility but are not applied independently from the saved server settings
 - with Cohere and the saved language `auto`, the language is detected per request like on `/v2/audio/process`; `verbose_json` reports the language that was applied
 - exact-pattern repetition filtering is enabled by default; `X-G3-Repetition-Filter: off` disables it without changing the selected response shape
 
@@ -1136,6 +1172,8 @@ Purpose:
 - returns the currently loaded model identifier if a model is already in memory
 - `model_fields` lists the fields of each backend, `service_fields` the service-wide ones; these two lists drive the admin form
 - `settings.model_profiles` holds the tuned values per model id (see `POST /api/admin/models/select`), read-only here
+- `settings.loaded_models` holds the served models with their overrides (see `PUT /api/admin/models/served`), read-only here: `PUT /api/admin/settings` ignores the key. `model_override_fields` lists the override keys, `loaded_model_identifiers` the identifier of every resident served model, `options.models[].served` marks the served models
+- `settings.unknown_model_fallback` (service-wide, default `false`): see `POST /v1/audio/transcriptions`
 
 Response shape:
 
@@ -1400,7 +1438,10 @@ Response shape:
 }
 ```
 
-`active` marks the selected model, `loaded` the model resident in memory.
+`active` marks the default model, `served` the models in `loaded_models`, `loaded` the models resident in memory.
+Served models also carry `serving_state` (`resident`, `failed`, `not_loaded`), `load_error` (the last load error),
+`device` and `weights_mb` (of a resident torch model, else `null`). The list is always the full catalog, so the admin
+can download and choose.
 
 Status values currently used:
 
@@ -1437,7 +1478,8 @@ Behavior:
 - the same model while it is loaded is a no-op with `ok: true` and `model_reloaded: false`
 - the same model while it is not loaded loads it: this is the retry after a failed load. No setting changes and `model_reloaded` is `true`; a load that fails again is a `500` and the selection stays.
 - requests that were accepted during a selection that failed run on the restored model instead of repeating the failing load. A request that named its own language keeps it, unless it equals the failed model's language. `models.asr.id` and the history name the restored model. Only one case cannot move: a chunk longer than 30 s made for Cohere or Parakeet when Whisper is restored, because Whisper would cut it. That request gets a retryable `503` (`/v2/audio/process`: `MODEL_UNAVAILABLE`).
-- after a successful selection requests already queued under the old model finish on the old model, also long ones. Their batches take turns with new requests, and each turn reloads the other model, so both are slower until the old queue is empty. The results are correct, and `loaded` can show `false` for the selected model in that time.
+- a selected model that is not served yet takes the old default's place in `loaded_models`; a served model only becomes the default (both stay resident). Other served models are not touched.
+- after a successful switch the old default is no longer served: it is unloaded and requests already queued under it move to the new default model (like after a failed selection), so nothing reloads a model that is not served.
 
 Status codes:
 
@@ -1445,6 +1487,37 @@ Status codes:
 - `400`: unknown model id
 - `409`: the model is not downloaded (`status` is not `ready`), so a selection never blocks the GPU lock on a download; or another selection is running
 - `500`: the load failed. On a switch selection and values are restored, the old model is reloaded and `detail` carries the real error text. On a retry of the active model only `detail` differs.
+
+### `PUT /api/admin/models/served`
+
+Purpose:
+
+- sets which models this server serves (`loaded_models`) and the default among them, and applies it
+
+Request body:
+
+```json
+{
+  "loaded_models": [
+    { "id": "CohereLabs/cohere-transcribe-2.0" },
+    { "id": "openai/whisper-large-v3-turbo", "local_gpu_device": "cuda:1", "local_model_precision": "fp16" }
+  ],
+  "default_model": "CohereLabs/cohere-transcribe-2.0"
+}
+```
+
+Behavior:
+
+- entry keys: `id` plus the per-model overrides `local_gpu_device`, `local_model_precision`, `batch_max_segments`, `cohere_cuda_graphs`, `transcription_language` (missing = the value the model runs with without one)
+- `default_model` must be one of the entries; without it the current default stays if it is still served, else the first entry. A new default is a model selection: its tuned values move to the top level, the old default's go to its profile
+- unloads removed models (their queued jobs move to the default model), loads added ones, reloads entries whose load values (device, precision, cache path, own CUDA-graph switch) changed and retries served models that are not resident. Only those models: the others keep serving
+- a model that fails to load stays served and is reported in `load_errors` and as `serving_state: "failed"`
+
+Status codes:
+
+- `200`: the shape of `PUT /api/admin/settings` plus `load_errors` (`{model id: error}`)
+- `400`: empty list, unknown model id, a model listed twice, unknown per-model keys, or a `default_model` that is not in the list
+- `409`: an added model is not downloaded, or a model selection is running
 
 ### `POST /api/admin/models/download`
 
@@ -1497,7 +1570,7 @@ Response fields:
 Status codes:
 
 - `400`: unsupported model id, or the model is still downloading
-- `409`: the model is the active one, select another model first; or a model selection is running
+- `409`: the model is the active one, select another model first; or it is served (`loaded_models`), untick it first; or a model selection is running
 
 ### `GET /api/admin/stats`
 
@@ -1673,6 +1746,7 @@ Form fields:
 
 - `file` (required): audio or video upload
 - `repeat_count` (optional): integer from `1` to `64`, default `1`
+- `model_id` (optional): one of the served models, default the default model; any other model is `409` (the benchmark never loads or changes the served models)
 
 Response fields:
 

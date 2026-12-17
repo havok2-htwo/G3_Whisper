@@ -249,10 +249,10 @@ The server also exposes:
 
 Compatibility notes:
 
-- `GET /v1/models` returns the currently active local model first, then the compatibility alias `whisper-1`. It needs no key. Clients store `data[0].id`, so the order must not change. Backend, language and load state are on `GET /v2/capabilities`.
-- `POST /v1/audio/transcriptions` routes through the same local transcription backend as `POST /transcribe/`.
+- `GET /v1/models` lists exactly the served models (`loaded_models`, see "Served Models" below), the default model first (`"default": true`), then the compatibility alias `whisper-1` (`alias_of` = the default). `loaded` says whether a model is resident right now (false while it loads or after a failed load); a served model is listed either way. It is gated like the transcription routes. Clients store `data[0].id`, so the default stays first. Backend, languages and load state per model are on `GET /v2/capabilities` (`models`).
+- `POST /v1/audio/transcriptions` routes through the same local transcription backend as `POST /transcribe/`. Its `model` field picks a served model: empty or `whisper-1` = the default model; a served model's id (any case), its short name after the `/` or its catalog label = that model. Anything else is `404` `model_not_loaded` and never loads a model (the admin switch `unknown_model_fallback` maps names that are no catalog model at all to the default).
 - `response_format` currently changes the output shape (`json`, `text`, `verbose_json`).
-- `model`, `language`, `prompt`, and `temperature` are accepted for client compatibility, but the current implementation does not yet apply them independently from the saved server settings.
+- `language`, `prompt`, and `temperature` are accepted for client compatibility, but the current implementation does not apply them independently from the saved server settings.
 
 ### Voice Vector
 
@@ -865,6 +865,7 @@ Active admin routes:
 - `DELETE /api/admin/settings/presets/{name}`
 - `GET /api/admin/models`
 - `POST /api/admin/models/select`
+- `PUT /api/admin/models/served`
 - `POST /api/admin/models/download`
 - `POST /api/admin/models/delete`
 - `GET /api/admin/stats`
@@ -880,10 +881,51 @@ older clients do not erase newer settings. Unknown fields (for example the remov
 `local_model` that names the removed `CohereLabs/cohere-transcribe-03-2026` is treated
 as `CohereLabs/cohere-transcribe-2.0`.
 
+### Served Models
+
+Only the server decides which ASR models are in memory; no client request ever loads a model the admin did not
+configure. The setting `loaded_models` is the ordered list of served models, `local_model` is the default among them:
+
+```json
+"local_model": "CohereLabs/cohere-transcribe-2.0",
+"loaded_models": [
+  { "id": "CohereLabs/cohere-transcribe-2.0" },
+  { "id": "openai/whisper-large-v3-turbo", "local_gpu_device": "cuda:1", "local_model_precision": "fp16" }
+]
+```
+
+- Entries are catalog ids, at least one, no repeats, order kept. A default that is not served becomes the first entry.
+- **Per-model overrides** (`LOADED_MODEL_OVERRIDE_KEYS` in `backend/genesis_whisper_server_storage.py`):
+  `local_gpu_device` (so a second model can live on the second card, e.g. `cuda:1` = RTX 2070 SUPER), `local_model_precision`,
+  `batch_max_segments`, `cohere_cuda_graphs`, `transcription_language` (used when a request names none). A missing override
+  means the value the model runs with today: the top-level settings for the default model, its `model_profiles` entry
+  (or its start tier) for any other model. Everything else (scheduler, ReDimNet, CUDA trim, auth, diarization, language
+  detection switch, cache path) stays service-wide. Unknown keys are dropped.
+- **Migration:** a settings file without `loaded_models` serves `[{ "id": <local_model> }]` with no overrides, i.e. exactly
+  what it served before. Presets never set `loaded_models` (a preset applied through Save Settings only changes the
+  default model's top-level values).
+- **Startup:** every entry is loaded and warmed up one after the other, the default first, each with its own values and
+  its own CUDA graphs. A model that is not downloaded or fails to load is logged and shown as `failed`; the others still load.
+- **Admin apply:** `PUT /api/admin/models/served` (admin UI: Models tab, "Served models") loads added models, unloads removed
+  ones (queued jobs of a removed model move to the default model) and reloads only entries whose load values (device,
+  precision, cache path, own CUDA-graph switch) changed. An unload releases only that model's memory and CUDA graphs;
+  `torch.compile`'s global cache is reset only when no model stays resident.
+- **Requests:** `/v1/audio/transcriptions` `model` and `/v2/audio/process` `request.model` pick a served model; without one
+  the default model runs, whatever language the request names (there is no routing by language). A language the chosen
+  model cannot transcribe is `422` as before (Cohere Transcribe has no `uk`; Whisper and Parakeet accept every option).
+  A model that is not served: v1 `404` `model_not_loaded`, v2 `422` `MODEL_NOT_LOADED`, both with `loaded_models`.
+  A served model that is not resident (failed load, still loading) may be (re)loaded by the batch worker, as before; the
+  lowest load function refuses every id that is not in `loaded_models` unless an admin action asks for it.
+- The admin benchmark and the Playground offer only served models.
+- One GPU lock serialises all models; two models give choice, not parallelism. VRAM of a second model has to be measured
+  on the target card before enabling it.
+
 ### Model Selection
 
-A model selection is the setting `local_model`, one ASR model is resident at a time. The
-order in the admin is: pick the model, then its presets, then its settings.
+A model selection is the setting `local_model`, the default of the served models. The
+order in the admin is: pick the model, then its presets, then its settings. Selecting a model that is not served yet
+puts it in the place of the old default in `loaded_models` (the old single-model switch); selecting a served model
+only makes it the default.
 
 - `MODEL_SETTINGS_FIELDS` (`backend/genesis_whisper_server_storage.py`) lists the fields each
   backend really reads, `SERVICE_SETTINGS_FIELDS` the service-wide ones. `GET` and
@@ -906,7 +948,8 @@ order in the admin is: pick the model, then its presets, then its settings.
   never land on the new one. Callers that omit the field are not checked.
 - `POST /api/admin/models/delete` refuses the active model with `409`, and any model while a
   selection runs.
-- Language validation stays global: a language a model does not use is still a valid request.
+- Language validation follows the model a request runs on: Cohere Transcribe 2.0 takes its 14 languages, Whisper and
+  Parakeet every option (incl. `uk`); Parakeet ignores the language.
 
 Settings presets: the admin settings panel offers the built-in GPU tiers `32GB VRAM`
 (RTX 5090) and `24GB VRAM` (RTX 4090 or RTX 3090), both with every G3 service on one card, and
