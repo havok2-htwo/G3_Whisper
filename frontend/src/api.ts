@@ -21,8 +21,6 @@ export type LoadedModelEntry = {
   batch_max_segments?: number;
   cohere_cuda_graphs?: boolean;
   transcription_language?: string;
-  // Explicit request languages the server routes to this model.
-  languages?: string[];
 };
 
 export type AdminSettings = {
@@ -212,7 +210,7 @@ export type KnownSpeakerProfile = {
 export type AudioProcessRequest = {
   schema_version: "2.0";
   mode: AudioProcessMode;
-  // One of the served models; without it the server picks (default model, or by language).
+  // One of the served models; without it the server uses its default model.
   model?: string;
   diarization?: {
     expected_speakers?: number;

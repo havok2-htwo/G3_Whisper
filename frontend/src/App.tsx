@@ -587,7 +587,6 @@ function cleanEntry(entry: LoadedModelEntry): LoadedModelEntry {
   if (typeof entry.batch_max_segments === "number" && entry.batch_max_segments > 0) next.batch_max_segments = entry.batch_max_segments;
   if (typeof entry.cohere_cuda_graphs === "boolean") next.cohere_cuda_graphs = entry.cohere_cuda_graphs;
   if (entry.transcription_language) next.transcription_language = entry.transcription_language;
-  if (entry.languages && entry.languages.length > 0) next.languages = entry.languages;
   return next;
 }
 
@@ -611,7 +610,6 @@ function ServedModelsEditor({
   const servedIds = new Set(draft.map((entry) => entry.id));
   const candidates = models.filter((model) => model.status === "ready" || model.served || servedIds.has(model.id));
   const dirty = JSON.stringify([draft.map(cleanEntry), draftDefault]) !== JSON.stringify([served.map(cleanEntry), defaultModel]);
-  const languageOptions = languages.filter((option) => option.value !== "auto");
 
   function toggle(model: ManagedModel, checked: boolean) {
     setDraft((current) => {
@@ -748,19 +746,6 @@ function ServedModelsEditor({
                     </select>
                   </label>
                 )}
-                <label>
-                  <span>Route these request languages here</span>
-                  <select
-                    multiple
-                    value={entry.languages ?? []}
-                    onChange={(event) =>
-                      update(model.id, { languages: Array.from(event.target.selectedOptions).map((option) => option.value) })
-                    }
-                  >
-                    {languageOptions.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
-                  </select>
-                  <span className="hint">A request with one of these languages goes to this model (first match wins).</span>
-                </label>
               </div>
             )}
           </div>
@@ -2138,7 +2123,7 @@ export default function App() {
                   <label>
                     <span>ASR model</span>
                     <select value={pipelineModel} onChange={(event) => setPipelineModel(event.target.value)}>
-                      <option value="">Server's choice (default, or by language)</option>
+                      <option value="">Default model</option>
                       {servedModelOptions.map((option) => (
                         <option key={option.value} value={option.value}>{option.label}</option>
                       ))}
@@ -2494,9 +2479,9 @@ export default function App() {
                 <h2 id="served-title">Served models</h2>
                 <p className="hint">
                   Only the server decides what is loaded: clients can use exactly the models ticked here (GET /v1/models
-                  lists them, default first) and never load another one. Requests without a model use the default; v2
-                  requests with an explicit language go to the model that routes it, else the default if it can do the
-                  language. Overrides apply to one model only; blank fields use the global settings. Applying loads added
+                  lists them, default first) and never load another one. Requests without a model (or with whisper-1) use
+                  the default, whatever language they name; a client picks another served model by its id
+                  (v1 <code>model</code>, v2 <code>request.model</code>). Overrides apply to one model only; blank fields use the global settings. Applying loads added
                   models, unloads removed ones and reloads only models whose load values changed.
                 </p>
               </div>
