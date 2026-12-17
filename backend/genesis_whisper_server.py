@@ -385,7 +385,7 @@ _LANDING_HTML = """<!doctype html>
         <p>
           Local speech recognition, voice embeddings and diarization. The transcription API
           (<code>POST /transcribe/</code>, <code>POST /v1/audio/transcriptions</code>, <code>GET /v1/models</code>,
-          <code>POST /v2/audio/process</code>) is open while no API key exists. Once an administrator creates a key,
+          <code>GET /v1/load</code>, <code>POST /v2/audio/process</code>) is open while no API key exists. Once an administrator creates a key,
           every request needs <code>Authorization: Bearer &lt;key&gt;</code> or <code>X-API-Key: &lt;key&gt;</code>.
         </p>
         <p>The admin pages under <code>/admin</code> require a username and password.</p>
