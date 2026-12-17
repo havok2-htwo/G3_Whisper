@@ -12,6 +12,7 @@ import numpy as np
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from backend import g3_load
 from backend import genesis_whisper_server_admin as admin
 from backend import genesis_whisper_server_api as legacy_api
 from backend import genesis_whisper_server_history as history
@@ -251,6 +252,28 @@ class AdminHistoryRouteTests(unittest.TestCase):
             response = client.post(f"/api/admin/history/{history_id}/retry")
 
         self.assertEqual(response.status_code, 422, response.text)
+
+    def test_retry_counts_as_work_in_the_load_meter_while_it_runs(self) -> None:
+        source_id = self._append_with_audio()
+        tracker = g3_load.LoadTracker("whisper", gpu_source=SimpleNamespace(read=lambda: []))
+        seen_inflight: list[int] = []
+
+        async def transcribe(*_args, **_kwargs):
+            seen_inflight.append(tracker.snapshot()["inflight"])
+            return ("Retried", 12, 1, "mock-asr", _GERMAN)
+
+        with (
+            mock.patch.object(admin, "get_load_tracker", return_value=tracker),
+            mock.patch.object(admin, "load_audio_file", return_value=np.full(16_000, 0.1, dtype=np.float32)),
+            mock.patch.object(v2, "_transcribe_audio", new=transcribe),
+            mock.patch.object(v2, "log_transcription"),
+            TestClient(self.app) as client,
+        ):
+            response = client.post(f"/api/admin/history/{source_id}/retry")
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(seen_inflight, [1])
+        self.assertEqual(tracker.snapshot()["inflight"], 0)
 
     def test_transcript_and_embedding_retries_create_linked_timed_rows_and_reuse_blob(self) -> None:
         original = b"one retained blob for source and retry"

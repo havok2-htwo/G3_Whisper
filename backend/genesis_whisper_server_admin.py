@@ -5,6 +5,7 @@ import re
 import sys
 import time
 import uuid
+from contextlib import nullcontext
 from statistics import mean
 from typing import Any, Dict, List
 
@@ -27,6 +28,7 @@ from .genesis_whisper_server_auth import (
     set_session_cookie,
 )
 from .g3_gpu import gpu_for_cuda_index
+from .g3_load import client_id_for_request, get_load_tracker
 from .genesis_whisper_server_perf import perf_snapshot
 from .genesis_whisper_server_batching import ModelFailoverError
 from .genesis_whisper_server_chunking import (
@@ -1237,6 +1239,10 @@ def create_admin_api(app: FastAPI) -> FastAPI:
 
         retry_id = uuid.uuid4().hex
         request_started = time.monotonic()
+        # GET /v1/load: the retry runs a full transcript on the card; the middleware does not see this path.
+        load_tracker = get_load_tracker()
+        load_scope = load_tracker.track(client_id_for_request(request)) if load_tracker is not None else nullcontext()
+        load_scope.__enter__()  # fail-open: track() swallows its own errors
         try:
             from .genesis_whisper_server_v2 import _generate_embedding, _record_log, _transcribe_audio
 
@@ -1299,6 +1305,7 @@ def create_admin_api(app: FastAPI) -> FastAPI:
         except RuntimeError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
         finally:
+            load_scope.__exit__(None, None, None)
             end_history_retry(history_id)
             lease.release()
 

@@ -1016,6 +1016,44 @@ Example response:
 }
 ```
 
+### `GET /v1/load`
+
+Load of this service (shared G3 load meter `backend/g3_load.py`, schema 1, identical in G3_EMBED, G3_RERANK,
+G3_WHISPER and G3_OmniVoice). Same gate as `GET /v1/models`, `Cache-Control: no-store`, answered from memory (no NVML
+call in the request). `?history=1` adds `history`.
+
+```json
+{
+  "object": "load", "schema": 1, "service": "whisper", "server_time": 1797540000.123, "sample_interval_s": 1.0,
+  "windows_s": [1, 5, 10, 30, 60],
+  "busy": {"1": 0.0, "5": 0.0, "10": 0.0, "30": 0.0, "60": 0.0},
+  "requests_per_s": {"1": 0.0, "5": 0.0, "10": 0.0, "30": 0.0, "60": 0.0},
+  "inflight": 0, "queued": 0,
+  "clients": {
+    "self": {"busy": {"1": 0.0, "...": 0.0}, "requests_per_s": {"1": 0.0, "...": 0.0}, "inflight": 0},
+    "others": {"busy": {"1": 0.0, "...": 0.0}, "requests_per_s": {"1": 0.0, "...": 0.0}, "inflight": 0}
+  },
+  "gpus": [{"index": 0, "uuid": "GPU-...", "name": "NVIDIA GeForce RTX 3090",
+            "util": {"1": 0.0, "...": 0.0}, "mem_used_mb": 0, "mem_total_mb": 24576, "power_w": 0.0}],
+  "history": {"bucket_s": 10, "points": [{"t": 1797539100, "busy": 0.0, "others_busy": 0.0, "gpu_util_max": 0.0, "requests": 0}]}
+}
+```
+
+- Measured work: `POST /transcribe/`, `POST /v1/audio/transcriptions`, `POST /v2/audio/process` (every mode, live and
+  background class alike: a long transcript or a diarization is one request until its result) and the admin
+  benchmark and history retry. Not measured: `/v1/load`, `/v1/models`, `/v2/capabilities`, `/v2/progress/...`,
+  `/health`, the other admin routes and static files.
+- `busy[w]`: share of the last w completed seconds in which at least one measured request was in progress (wall
+  clock, 0..1). `requests_per_s[w]`: measured requests started per second.
+- `clients.self` / `clients.others`: processing time of the requests of this caller / of everyone else in the window
+  divided by its length (capped at 1.0). The caller is identified by the `X-G3-Client` header (up to 64 characters
+  `[A-Za-z0-9._:-]`), else a SHA-256 of its API key, else its IP.
+- `queued`: long jobs the batch worker has not admitted yet plus every GPU phase (ASR batch, diarization, language
+  detection; interactive and background) waiting for the local GPU lock.
+- `gpus`: the cards this service uses, NVML utilisation of the whole card (all processes) sampled once per second;
+  empty without NVML.
+- `history`: 15 minutes in 90 buckets of 10 s, oldest first, empty buckets as zeros; `others_busy` excludes the caller.
+
 ### `POST /v1/audio/transcriptions`
 
 Purpose:

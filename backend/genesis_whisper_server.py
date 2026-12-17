@@ -10,12 +10,14 @@ import uvicorn
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse, HTMLResponse
 
+from .g3_load import install_load_meter
 from .genesis_whisper_server_admin import create_admin_api
 from .genesis_whisper_server_api import create_api, process_local_asr_batch
 from .genesis_whisper_server_batching import WhisperBatchManager
-from .genesis_whisper_server_globals import current_settings
+from .genesis_whisper_server_auth import authorize_api_key
+from .genesis_whisper_server_globals import batch_runtime_state, batch_state_lock, current_settings
 from .genesis_whisper_server_history import reset_history_audio_store, shutdown_history_audio_store
-from .genesis_whisper_server_gpu import PriorityGpuLock, run_blocking_gpu_phase
+from .genesis_whisper_server_gpu import BACKGROUND, INTERACTIVE, PriorityGpuLock, run_blocking_gpu_phase
 from .genesis_whisper_server_presets import FIRST_START_PRESET, load_settings_or_first_start_preset
 from .genesis_whisper_server_v2 import create_v2_api, create_v2_capabilities_api
 
@@ -274,6 +276,29 @@ app = create_api(app)
 app = create_v2_api(app)
 app = create_v2_capabilities_api(app)
 app = create_admin_api(app)
+
+
+def _whisper_queue_depth() -> int:
+    """Accepted but waiting: long jobs the batch worker has not admitted yet, plus every GPU phase (ASR batch,
+    diarization, language detection, interactive or background) waiting for the local GPU lock."""
+    with batch_state_lock:
+        waiting_jobs = int(batch_runtime_state.get("waiting_jobs") or 0)
+    lock = getattr(app.state, "local_gpu_lock", None)
+    lock_waiters = lock.waiting(INTERACTIVE) + lock.waiting(BACKGROUND) if lock is not None else 0
+    return max(0, waiting_jobs) + lock_waiters
+
+
+# GET /v1/load (shared G3 load meter, schema 1): busy/requests per window, own vs. other senders, card utilisation.
+# Measured: the public work routes (v1 and v2; background /v2 transcripts and diarizations are HTTP requests until
+# their result, so they count in busy/inflight) and the admin benchmark; the admin history retry counts itself.
+# Before the catch-all route below, so /v1/load is matched first. Same gate as /v1/models.
+install_load_meter(
+    app,
+    service="whisper",
+    paths=("/transcribe/", "/v1/audio/transcriptions", "/v2/audio/process", "/api/admin/benchmark"),
+    authorize=authorize_api_key,
+    queue_probe=_whisper_queue_depth,
+)
 
 
 def _frontend_index_response() -> Union[HTMLResponse, FileResponse]:
