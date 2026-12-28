@@ -844,11 +844,17 @@ Transcripts are written to disk only while debug recording is on. It is off by d
 Debug off:
 
 - No transcript, sender IP, file name or access line is written to disk or to the console. Start, model loading and
-  errors are still logged; an error of a request shows its type and code location, not its text, because the text can
-  quote the input.
+  errors are still logged; an error of a request, or one that nobody catches, shows its type and code location, not its
+  text, because the text can quote the input.
 - The admin history, the recent batches and the recent jobs live in memory for 5 minutes after their end. The history
   shows the number of characters instead of the text. Counters and averages (since the server start) stay.
 - The progress of a finished request (`GET /v2/progress/{progress_id}`) goes after 285 s.
+
+Debug on or off:
+
+- `ffmpeg` needs an upload as a file, so a copy (`genesis-whisper-input-*`) lies in the temporary folder of the system
+  while it is converted. If the server is killed meanwhile, the copy goes within 5 minutes after the restart.
+- Each client API key keeps its sums and the day of its last use, not the time.
 
 Debug on (Settings tab, "Debug recording", or `PUT /api/admin/debug`), for 1 hour (default), 8 hours, 24 hours or until
 it is switched off:
@@ -857,6 +863,10 @@ it is switched off:
   languages and full error texts; the history keeps the texts. A banner on every tab shows that it is on.
 - The choice survives a restart. A missing, unreadable or expired `logs/debug.json` means off.
 - Switching it off, or the end of the time, deletes `debug.log`, the texts in the history and the retained audio.
+
+Before going back to a version without this switch, switch debug off while the server still runs. An older version ignores
+`logs/debug.json`, `logs/debug.log` and `logs/debug.log.1`: the recordings would stay, and "until I switch it off" would
+be on again after the next update. If the server no longer starts, delete these three files by hand.
 
 The first start of this version with debug off deletes `logs/transcription_log.jsonl`, the transcript log of older
 versions, for good. Copy it before the update if you still need it. Files where the operating system collects the output

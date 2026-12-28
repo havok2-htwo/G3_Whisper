@@ -778,6 +778,8 @@ class WhisperBatchManager:
                         await self._process_batch(batch_items, fast_path=plan.fast_path)
                 finally:
                     self._gpu_lock.release()
+                    # The wait for the next job may take all night: do not hold the last recording and its text.
+                    plan = batch_items = None
                 self._settled_gpu_activity = None
         except asyncio.CancelledError:
             raise

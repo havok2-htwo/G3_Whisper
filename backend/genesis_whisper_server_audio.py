@@ -5,6 +5,7 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -13,6 +14,8 @@ from typing import BinaryIO, Iterator, Optional
 import numpy as np
 import soundfile as sf
 from fastapi import HTTPException
+
+from . import g3_debug
 
 
 def _normalize_audio_data(audio_data: np.ndarray) -> np.ndarray:
@@ -62,22 +65,27 @@ def _resample_in_chunks(audio_data: np.ndarray, source_rate: int, target_rate: i
 INPUT_PREFIX = "genesis-whisper-input-"
 # The names tempfile makes from the prefix and _safe_temp_suffix, nothing else.
 _INPUT_NAME = re.compile(re.escape(INPUT_PREFIX) + r"[a-z0-9_]{8}\.\w{1,10}")
-ORPHANED_INPUT_AGE_S = 300.0
+# The copies this process is working with.
+_active_inputs: set[str] = set()
+_active_inputs_lock = threading.Lock()
 
 
 def remove_orphaned_inputs() -> int:
-    """Delete the upload copies (_seekable_ffmpeg_input) a killed process left in the temp directory; at the start.
+    """Delete the upload copies (_seekable_ffmpeg_input) a killed process left in the temp directory. Runs at the start
+    and every 10 s (g3_debug, always): after a quick restart such a copy is still too young for the first round.
 
-    Only files of this service with exactly such a name, of the same user and older than 5 minutes; links are left
-    alone."""
+    Only files of this service with exactly such a name, of the same user and older than 285 s, never one that this
+    process is converting; links are left alone. The age protects the copies of another running instance."""
 
     removed = 0
-    oldest = time.time() - ORPHANED_INPUT_AGE_S
+    oldest = time.time() - g3_debug.MAX_AGE_S
     try:
         with os.scandir(tempfile.gettempdir()) as entries:
             names = [entry.path for entry in entries if _INPUT_NAME.fullmatch(entry.name)]
     except OSError:
         return 0
+    with _active_inputs_lock:
+        names = [path for path in names if path not in _active_inputs]
     for path in names:
         try:
             info = os.lstat(path)
@@ -119,6 +127,8 @@ def _seekable_ffmpeg_input(audio_file: BinaryIO, filename: str) -> Iterator[str]
                 delete=False,
             ) as temp_file:
                 temp_path = temp_file.name
+                with _active_inputs_lock:
+                    _active_inputs.add(temp_path)
                 shutil.copyfileobj(audio_file, temp_file, length=1024 * 1024)
         except Exception as exc:
             raise HTTPException(
@@ -135,8 +145,10 @@ def _seekable_ffmpeg_input(audio_file: BinaryIO, filename: str) -> Iterator[str]
                 pass
             except OSError:
                 # A failed cleanup must not discard an otherwise valid
-                # transcription result. The OS temp cleanup can reclaim it.
+                # transcription result. remove_orphaned_inputs tries again.
                 pass
+            with _active_inputs_lock:
+                _active_inputs.discard(temp_path)
 
 
 def _decode_audio_with_ffmpeg(

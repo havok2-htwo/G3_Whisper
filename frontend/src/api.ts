@@ -339,7 +339,7 @@ export type WhoAmI = {
 export type ApiKeyUsage = {
   total_seconds_processed: number;
   request_count: number;
-  last_used_at: string | null;
+  last_used_at: string | null; // day, YYYY-MM-DD
 };
 
 export type ApiKeyInfo = {

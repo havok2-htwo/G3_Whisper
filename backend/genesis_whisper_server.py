@@ -233,7 +233,6 @@ async def startup_server(app: FastAPI):
             file=sys.stderr,
         )
     reset_history_audio_store(enabled=history_audio_wanted())
-    remove_orphaned_inputs()
     print(
         f"Geladene Start-Konfiguration: "
         f"Lokales ASR-Modell='{current_settings['local_model']}', "
@@ -279,12 +278,15 @@ async def shutdown_server(app: FastAPI):
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    await startup_server(app)
+    # Before the models load: old recordings go at once, also when a model hangs or the start fails.
+    g3_debug.start()
     try:
-        g3_debug.start()
-        yield
+        await startup_server(app)
+        try:
+            yield
+        finally:
+            await shutdown_server(app)
     finally:
-        await shutdown_server(app)
         g3_debug.stop()
 
 
@@ -296,7 +298,7 @@ def configure_debug(folder: Union[str, Path] = LOGS_DIR, legacy_log: Union[str, 
                 "texts (they can contain file names), and the uploaded audio if \"Keep the original audio\" is on",
         prune=[prune_history, prune_recent],
         on_off=[drop_debug_details],
-        always=[login_rate_limiter.prune, progress_registry.prune],
+        always=[login_rate_limiter.prune, progress_registry.prune, remove_orphaned_inputs],
         legacy_files=[legacy_log],
     )
 

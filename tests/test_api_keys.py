@@ -9,6 +9,7 @@ import json
 import tempfile
 import time
 import unittest
+from datetime import datetime
 from pathlib import Path
 from unittest import mock
 
@@ -137,6 +138,32 @@ class ApiKeyGateTests(_StoreCase):
         self.store.flush()
         saved = json.loads(self.store.secrets_path.read_text(encoding="utf-8"))
         self.assertEqual(saved["api_keys"][created["id"]]["usage"]["request_count"], 3)
+
+    def test_only_the_day_of_the_last_use_is_stored_and_shown(self) -> None:
+        created = self.store.create_api_key("client")
+        self.assertIsNone(self.store.list_api_keys()[0]["usage"]["last_used_at"])
+        days = {datetime.now().date().isoformat()}
+        self.store.record_api_key_usage(created["id"], 2.5)
+        self.store.flush()
+        days.add(datetime.now().date().isoformat())  # midnight
+        saved = json.loads(self.store.secrets_path.read_text(encoding="utf-8"))["api_keys"][created["id"]]["usage"]
+        shown = self.store.list_api_keys()[0]["usage"]
+        self.assertIn(shown["last_used_at"], days)
+        self.assertEqual(saved["last_used_at"], shown["last_used_at"])
+
+    def test_the_time_an_older_version_stored_is_shortened_at_the_start(self) -> None:
+        created = self.store.create_api_key("client")
+        for stored, day in (
+            ("2026-12-28T12:34:56.789012+00:00", "2026-12-28"), ("2026-12-28", "2026-12-28"), (None, None), ("?", None),
+        ):
+            with self.subTest(stored=stored):
+                payload = json.loads(self.store.secrets_path.read_text(encoding="utf-8"))
+                payload["api_keys"][created["id"]]["usage"].update(last_used_at=stored, request_count=7)
+                self.store.secrets_path.write_text(json.dumps(payload), encoding="utf-8")
+                usage = auth.AuthStore(self.root).list_api_keys()[0]["usage"]
+                self.assertEqual((usage["last_used_at"], usage["request_count"]), (day, 7))
+                saved = json.loads(self.store.secrets_path.read_text(encoding="utf-8"))
+                self.assertEqual(saved["api_keys"][created["id"]]["usage"]["last_used_at"], day)
 
     def test_keys_survive_a_reload_of_the_file(self) -> None:
         created = self.store.create_api_key("client")

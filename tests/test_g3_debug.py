@@ -582,6 +582,203 @@ def test_websocket_lines_of_uvicorn_carry_no_address(make, place, service_log):
         logger.setLevel(level)
 
 
+# ---------------------------------------------------------------- errors that nobody catches
+
+
+@pytest.fixture
+def python_hooks(monkeypatch):
+    """The hooks of Python itself: pytest sets its own ones."""
+    monkeypatch.setattr(threading, "excepthook", threading.__excepthook__)
+    monkeypatch.setattr(sys, "excepthook", sys.__excepthook__)
+    monkeypatch.setattr(sys, "unraisablehook", sys.__unraisablehook__)
+
+
+def hooks() -> tuple:
+    return threading.excepthook, sys.excepthook, sys.unraisablehook
+
+
+def in_thread(function, *args) -> None:
+    thread = threading.Thread(target=function, args=args, name="worker " + SECRET)
+    thread.start()
+    thread.join()
+
+
+class Broken:
+    def __repr__(self):
+        return SECRET
+
+    def __del__(self):
+        fail(SECRET)
+
+
+def crash_everywhere() -> None:
+    in_thread(fail, SECRET)
+    Broken()
+    sys.excepthook(*(lambda exc: (type(exc), exc, exc.__traceback__))(caught(fail, SECRET)))
+
+
+NAMES = ["threading.excepthook", "sys.unraisablehook", "sys.excepthook"]
+
+
+def test_uncaught_errors_show_type_and_place_only(make, place, python_hooks, capfd):
+    before = hooks()
+    mode = make()
+    mode.start()
+    mode.start()  # a second start must not stack them
+    crash_everywhere()
+    err = capfd.readouterr().err
+    assert re.findall(r"uncaught error \((\S+)\): RuntimeError\n", err) == NAMES
+    assert err.count(", in fail\n") == 3 and SECRET not in err
+    assert not (place / "debug.log").exists()
+    mode.switch(True)
+    crash_everywhere()
+    err = capfd.readouterr().err
+    assert err.count("uncaught error") == 3 and SECRET not in err  # never in the normal log, debug or not
+    entries = [entry for entry in lines(place / "debug.log") if entry["kind"] == "error"]
+    assert [entry["logger"] for entry in entries] == NAMES
+    assert all(f"RuntimeError: {SECRET}\n" in entry["text"] for entry in entries)
+    assert [entry["message"] for entry in entries] == ["worker " + SECRET, "Broken.__del__", ""]
+    mode.switch(False)
+    crash_everywhere()
+    assert SECRET not in capfd.readouterr().err and not (place / "debug.log").exists()
+    mode.stop()
+    assert hooks() == before
+
+
+def test_a_start_after_the_thread_died_does_not_stack_the_hooks(make, python_hooks, capfd):
+    before = hooks()
+    mode = make()
+    mode.start()
+    mode._stop.set()
+    mode._thread.join()  # as in a forked child
+    mode.start()
+    in_thread(fail, SECRET)
+    assert capfd.readouterr().err.count("uncaught error") == 1
+    mode.stop()
+    assert hooks() == before
+
+
+def test_a_thread_may_still_end_with_sys_exit(make, python_hooks, capfd):
+    make().start()
+    in_thread(sys.exit, SECRET)
+    assert capfd.readouterr().err == ""
+
+
+def test_an_uncaught_error_without_a_value_is_reported_too(make, python_hooks, capfd):
+    make().start()
+    threading.excepthook(threading.ExceptHookArgs((ValueError, None, None, None)))
+    assert "uncaught error (threading.excepthook): ValueError\n" in capfd.readouterr().err
+
+
+def test_hooks_of_others_are_called_without_the_text_and_come_back(make, place, monkeypatch, python_hooks, capfd):
+    calls = []
+    monkeypatch.setattr(threading, "excepthook",
+                        lambda args: calls.append((args.exc_type, args.exc_value, args.thread)))
+    monkeypatch.setattr(sys, "excepthook", lambda kind, error, _place: calls.append((kind, error, None)))
+    monkeypatch.setattr(sys, "unraisablehook", lambda args: calls.append((args.exc_type, args.exc_value, args.object)))
+    before = hooks()
+    mode = make()
+    mode.start()
+    for on in (False, True):
+        mode.switch(on)
+        calls.clear()
+        crash_everywhere()
+        assert [kind for kind, _, _ in calls] == [RuntimeError] * 3
+        assert all(type(error) is RuntimeError and str(error) == "" and error.__traceback__ for _, error, _ in calls)
+        assert isinstance(calls[0][2], threading.Thread) and calls[1][2] is None
+    assert SECRET not in capfd.readouterr().err
+    mode.stop()
+    assert hooks() == before
+
+
+def test_a_failing_hook_of_others_is_reported_without_its_text(make, monkeypatch, python_hooks, capfd):
+    monkeypatch.setattr(threading, "excepthook", lambda args: fail(SECRET))
+    make().start()
+    in_thread(fail, SECRET)
+    err = capfd.readouterr().err
+    assert "uncaught error (threading.excepthook): RuntimeError" in err and "set before this module failed" in err
+    assert SECRET not in err
+
+
+def test_a_hook_that_was_set_later_stays_and_nothing_runs_in_circles(make, monkeypatch, python_hooks, capfd):
+    calls = []
+    mode = make()
+    mode.start()
+    ours = threading.excepthook
+
+    def later(args):
+        calls.append(args.exc_type)
+        ours(args)
+
+    monkeypatch.setattr(threading, "excepthook", later)
+    mode.stop()
+    assert threading.excepthook is later
+    in_thread(fail, "plain")
+    assert calls == [RuntimeError] and "RuntimeError: plain" in capfd.readouterr().err  # stopped: Python's own again
+    mode.start()
+    in_thread(fail, SECRET)
+    err = capfd.readouterr().err
+    assert len(calls) == 2 and err.count("uncaught error") == 1 and SECRET not in err
+    mode.stop()
+    assert threading.excepthook is later
+
+
+def test_errors_that_cannot_be_made_again_reach_other_hooks_as_a_plain_exception():
+    class Picky(Exception):
+        def __new__(cls, needed):
+            return super().__new__(cls, needed)
+
+    bare = g3_debug._without_text(Picky, None)
+    assert type(bare) is Exception and str(bare) == "Picky"
+
+
+def test_an_error_during_a_write_does_not_block_the_thread(make, place, monkeypatch, python_hooks, capfd):
+    """The garbage collector may run a failing __del__ while this thread holds the lock of debug.log."""
+    mode = make()
+    mode.start()
+    mode.switch(True)
+    append, broken = mode._append, [Broken()]
+
+    def with_collector(line):
+        broken.clear()
+        return append(line)
+
+    monkeypatch.setattr(mode, "_append", with_collector)
+    thread = threading.Thread(target=mode.write, args=("note",), daemon=True)
+    thread.start()
+    thread.join(10)
+    assert not thread.is_alive()
+    assert [entry["kind"] for entry in lines(place / "debug.log")] == ["error", "note"]
+
+
+@pytest.mark.parametrize("on", [False, True])
+def test_a_process_that_dies_shows_no_text(place, on):
+    if on:
+        (place / "debug.json").write_text('{"on": true, "until": null}')
+    code = ("import importlib.util, sys, threading; from pathlib import Path\n"
+            "spec = importlib.util.spec_from_file_location('g3_debug', sys.argv[1])\n"
+            "g3_debug = sys.modules['g3_debug'] = importlib.util.module_from_spec(spec)\n"
+            "spec.loader.exec_module(g3_debug)\n"
+            "g3_debug.configure(Path(sys.argv[2]), records='x'); g3_debug.start()\n"
+            "def fail(text=sys.argv[3]): raise RuntimeError(text)\n"
+            "class Late:\n"
+            "    def __del__(self, fail=fail): fail()\n"
+            "late = Late()\n"
+            "thread = threading.Thread(target=fail); thread.start(); thread.join()\n"
+            "fail()\n")
+    done = subprocess.run([sys.executable, "-I", "-c", code, g3_debug.__file__, str(place), SECRET],
+                          capture_output=True, text=True, timeout=60)
+    assert done.returncode == 1, done.stderr  # not a crash of Python itself
+    assert re.findall(r"uncaught error \((\S+)\): RuntimeError\n", done.stderr) == [NAMES[0], NAMES[2], NAMES[1]]
+    assert SECRET not in done.stdout + done.stderr
+    log = place / "debug.log"
+    assert log.exists() is on
+    if on:
+        entries = [entry for entry in lines(log) if entry["kind"] == "error"]
+        assert [entry["logger"] for entry in entries] == [NAMES[0], NAMES[2]]  # too late for the third one
+        assert all(SECRET in entry["text"] for entry in entries)
+
+
 # ---------------------------------------------------------------- helper
 
 

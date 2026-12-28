@@ -10,7 +10,7 @@ export interface ApiKeyRow {
   alias: string;
   hint: string | null; // masked preview "rerank_AbCd…wXyZ" (null for keys created before the hint existed)
   created_at: string | null; // ISO
-  last_used_at: string | null; // ISO
+  last_used_at: string | null; // day, YYYY-MM-DD
   requests: number;
   usage: number | null; // service unit (documents, texts, audio seconds, characters)
 }
@@ -30,6 +30,7 @@ export interface ApiKeysPanelProps {
 
 const fmtDate = (iso: string | null) => {
   if (!iso) return "Never";
+  if (/^\d{4}-\d{2}-\d{2}$/.test(iso)) return iso; // a plain day has no time
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return "—";
   const p = (n: number) => String(n).padStart(2, "0");

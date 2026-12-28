@@ -34,8 +34,9 @@ Wiring (G3_EMBED shown):
     logger.error("embedding failed: %s", g3_debug.describe(exc)) # type and place: str(exc) may quote the input
 
 The cleanup functions run in the thread "g3-debug" or in that of the PUT request, never in the event loop.
-From start() on, tracebacks in the normal log show type and place only; the full text goes to debug.log while debug is
-on. A process that only reads the switch of another one uses configure(..., follow=True, log_name="debug-x.log").
+From start() to stop(), tracebacks in the normal log and errors that nobody catches (threads, main thread, __del__) show
+type and place only; the full text goes to debug.log while debug is on.
+A process that only reads the switch of another one uses configure(..., follow=True, log_name="debug-x.log").
 Standard library only; add_debug_routes needs Starlette.
 """
 from __future__ import annotations
@@ -53,6 +54,7 @@ import sys
 import threading
 import time
 import traceback
+import types
 from pathlib import Path
 from typing import Any, Callable, Iterable, Optional, Union
 
@@ -144,7 +146,7 @@ def trace(exc: BaseException) -> str:
 def _warn(message: str) -> None:
     try:  # a closed stderr or a full disk must not stop the cleanup
         print(f"[G3_DEBUG] {message}", file=sys.stderr, flush=True)
-    except (OSError, ValueError):
+    except (OSError, ValueError, RuntimeError):  # RuntimeError: called while this thread is writing to stderr
         pass
 
 
@@ -231,6 +233,77 @@ class _CleanFormatter(logging.Formatter):
         return (self.inner or logging.Formatter()).format(clean)
 
 
+def _without_text(kind: type[BaseException], place: Any) -> BaseException:
+    """An error of the same type and place, but without its text, causes and notes."""
+    try:
+        bare = kind.__new__(kind)
+    except Exception:  # noqa: BLE001 - ExceptionGroup and others need arguments
+        bare = Exception(kind.__name__)
+    return bare.with_traceback(place)
+
+
+class _UncaughtHook:
+    """In place of threading.excepthook, sys.excepthook or sys.unraisablehook, which print the text of the error and of
+    the object. A hook that somebody else had set there is still called, with an error that has no text."""
+
+    def __init__(self, mode: "DebugMode", module: Any, name: str) -> None:
+        before = getattr(module, name)
+        while isinstance(before, _UncaughtHook) and not before.active:
+            before = before.before
+        self.mode, self.module, self.name, self.before = mode, module, name, before
+        self.active = True
+        setattr(module, name, self)
+
+    def remove(self) -> None:
+        self.active = False  # a hook that was set after ours may still call it
+        if getattr(self.module, self.name) is self:
+            setattr(self.module, self.name, self.before)
+
+    def __call__(self, *args: Any) -> None:
+        if not self.active:
+            top = getattr(self.module, self.name)
+            if not (isinstance(top, _UncaughtHook) and top.active and self.before in _PYTHON_HOOKS):
+                self.before(*args)  # otherwise the hook of a later start() has already reported it
+            return
+        try:
+            if len(args) == 3:
+                self._handle(*args)
+            else:
+                self._handle(args[0].exc_type, args[0].exc_value, args[0].exc_traceback, args[0])
+        except Exception as exc:  # noqa: BLE001 - Python would print it with its text
+            _warn(f"{self.name} failed: {_type_name(exc)}")
+
+    def _handle(self, kind: type[BaseException], error: Optional[BaseException], place: Any,
+                details: Any = None) -> None:
+        bare = _without_text(kind, place)
+        if error is None:  # allowed for threading.excepthook and sys.unraisablehook
+            error = bare
+        thread = getattr(details, "thread", None)
+        if not (kind is SystemExit and self.module is threading):  # a thread may end that way, Python prints nothing
+            _warn(f"uncaught error ({self.module.__name__}.{self.name}): {trace(error)}")
+            if self.mode.is_on():
+                source = thread if thread is not None else getattr(details, "object", None)
+                name = getattr(source, "name" if thread is not None else "__qualname__", type(source).__name__)
+                self.mode.write("error", logger=f"{self.module.__name__}.{self.name}",
+                                message="" if source is None else name,  # no repr(): it may fail
+                                text="".join(traceback.format_exception(None, error, error.__traceback__)))
+        if self.before in _PYTHON_HOOKS or isinstance(self.before, _UncaughtHook):
+            return
+        try:
+            if details is None:
+                self.before(type(bare), bare, place)
+            elif self.module is threading:
+                self.before(threading.ExceptHookArgs((type(bare), bare, place, thread)))
+            else:  # sys.UnraisableHookArgs cannot be created
+                self.before(types.SimpleNamespace(exc_type=type(bare), exc_value=bare, exc_traceback=place,
+                                                  err_msg=None, object=None))
+        except Exception as exc:  # noqa: BLE001
+            self.mode._once(f"the {self.name} set before this module failed: {describe(exc)}")
+
+
+_PYTHON_HOOKS = (threading.__excepthook__, sys.__excepthook__, sys.__unraisablehook__)
+
+
 def _stream_handlers() -> list[logging.Handler]:
     loggers = [logging.getLogger(), *list(logging.Logger.manager.loggerDict.values())]
     found = {id(h): h for item in loggers for h in list(getattr(item, "handlers", ()))
@@ -269,7 +342,8 @@ class DebugMode:
         self._on_off = tuple(on_off)
         self._always = tuple(always)
         self._switching = threading.RLock()  # changes of the state and the cleanup, one after the other
-        self._writing = threading.Lock()  # writing and deleting debug.log: no request creates it again
+        # Writing and deleting debug.log: no request creates it again. Reentrant: a __del__ may fail during a write.
+        self._writing = threading.RLock()
         self._was_on: Optional[bool] = None
         self._next_cleanup = 0.0
         self._warned: set[str] = set()
@@ -279,6 +353,7 @@ class DebugMode:
         self._access_level: Optional[int] = None
         self._websockets = _NoWebSocketLines(self)
         self._formatted: dict[int, tuple[logging.Handler, _CleanFormatter]] = {}
+        self._hooks: list[_UncaughtHook] = []
         # (Unix time or None, time.monotonic() or None) = on, None = off. Replaced as a whole, never changed.
         self._state: Optional[tuple[Optional[float], Optional[float]]] = self._read_state()
 
@@ -380,7 +455,7 @@ class DebugMode:
 
     def write(self, kind: str, **fields: Any) -> bool:
         """One JSON line in debug.log. Does nothing while debug is off. Never raises."""
-        if not self.is_on():
+        if not self.is_on() or sys.is_finalizing():  # astimezone() crashes Python 3.13 and 3.14 while they end
             return False
         try:
             entry = {"time": dt.datetime.now().astimezone().isoformat(timespec="milliseconds"), "kind": kind, **fields}
@@ -535,6 +610,9 @@ class DebugMode:
             if self._thread is not None and self._thread.is_alive():
                 return
             logging.getLogger("uvicorn.error").addFilter(self._websockets)
+            if not self._hooks:
+                self._hooks = [_UncaughtHook(self, module, name) for module, name in (
+                    (threading, "excepthook"), (sys, "excepthook"), (sys, "unraisablehook"))]
             self._tick()
             if self.is_on():
                 until = self.payload()["until"]
@@ -545,7 +623,7 @@ class DebugMode:
             self._thread.start()
 
     def stop(self) -> None:
-        """End the thread and give the loggers back. The switch stays as it is."""
+        """End the thread and give the loggers and the hooks for uncaught errors back. The switch stays as it is."""
         self._stop.set()
         thread = self._thread
         if thread is not None and thread is not threading.current_thread():
@@ -557,6 +635,9 @@ class DebugMode:
                 if handler.formatter is formatter:
                     handler.setFormatter(formatter.inner)
             self._formatted.clear()
+            for hook in self._hooks:
+                hook.remove()
+            self._hooks = []
 
 
 # ---------------------------------------------------------------- process-wide switch

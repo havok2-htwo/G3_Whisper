@@ -3,14 +3,18 @@
 test_g3_debug.py, the running service on both ports in test_tls_route.py. CPU only, no models."""
 from __future__ import annotations
 
+import asyncio
 import contextlib
+import gc
 import io
 import json
 import os
+import sys
 import tempfile
 import threading
 import time
 import unittest
+import weakref
 from collections import deque
 from pathlib import Path
 from unittest import mock
@@ -205,6 +209,87 @@ class SchedulerTests(_SchedulerTestCase):
         self.assertEqual(state["total_batches_processed"], processed)
         await self.scenario.drain(running)
         self.assertEqual([item.text for item in await running], ["running:0"])
+
+
+    async def test_the_idle_worker_holds_neither_the_last_recording_nor_its_text(self) -> None:
+        self.scenario.failing_owner = "bad"
+        for count, owner in enumerate(("good", "bad"), 1):  # after a failed batch as well
+            task = self.submit(owner, 1)
+            await self.scenario.wait_for_batches(count)
+            job = weakref.ref(*self.manager._jobs.values())  # it owns the audio and the results
+            self.scenario.release()
+            await asyncio.wait((task,))
+            self.assertEqual(task.exception() is None, owner == "good")
+            del task
+            await self.settle()
+            gc.collect()
+            self.assertIsNone(job(), owner)
+
+
+class StartTests(DebugTestCase, unittest.IsolatedAsyncioTestCase):
+    async def test_old_recordings_go_before_the_models_load_and_a_failed_start_ends_the_cleanup(self) -> None:
+        self.legacy.write_text(CANARY, encoding="utf-8")
+        hook = sys.excepthook
+
+        async def models_fail(app) -> None:
+            self.assertFalse(self.legacy.exists())
+            self.assertTrue(self.debug._thread.is_alive())
+            self.assertIsNot(sys.excepthook, hook)
+            raise RuntimeError("no model")
+
+        with mock.patch.object(server, "startup_server", models_fail), self.assertRaisesRegex(RuntimeError, "no model"):
+            async with server.lifespan(server.app):
+                self.fail("started")
+        self.assertFalse(self.debug._thread.is_alive())
+        self.assertIs(sys.excepthook, hook)
+
+
+class UploadCopyTests(DebugTestCase):
+    """The file ffmpeg reads: what a killed process left goes soon, what this process converts stays."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.temp = self.root / "tmp"
+        self.temp.mkdir()
+        patch = mock.patch.object(tempfile, "gettempdir", return_value=str(self.temp))
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    @staticmethod
+    def age(path, seconds: float) -> None:
+        os.utime(path, (time.time() - seconds,) * 2)
+
+    def round(self) -> list[str]:
+        self.debug._next_cleanup = 0.0
+        self.debug._check()
+        return [path.name for path in self.temp.iterdir()]
+
+    def test_a_copy_that_is_still_young_at_the_restart_goes_within_five_minutes(self) -> None:
+        orphan = self.temp / "genesis-whisper-input-abcd1234.m4a"
+        for debug_on in (False, True):
+            with self.subTest(debug_on=debug_on):
+                self.debug.switch(debug_on)
+                orphan.write_bytes(b"x")
+                self.age(orphan, 10)  # systemd starts the service again after 10 s
+                self.debug.start()
+                self.addCleanup(self.debug.stop)
+                self.assertEqual(self.round(), [orphan.name])
+                self.age(orphan, 300 - g3_debug.CLEANUP_EVERY_S)  # the last round before the 5 minutes are over
+                self.assertEqual(self.round(), [])
+
+    def test_a_running_conversion_keeps_its_file_however_long_it_takes(self) -> None:
+        with audio._seekable_ffmpeg_input(io.BytesIO(b"recording"), "a.m4a") as path:
+            self.age(path, 3600)
+            self.assertEqual(self.round(), [os.path.basename(path)])
+        self.assertEqual(self.round(), [])
+        self.assertEqual(audio._active_inputs, set())
+
+    def test_a_copy_that_could_not_be_deleted_is_tried_again(self) -> None:
+        with mock.patch.object(audio.os, "unlink", side_effect=PermissionError):
+            with audio._seekable_ffmpeg_input(io.BytesIO(b"recording"), "a.m4a") as path:
+                pass
+        self.age(path, 300)
+        self.assertEqual(self.round(), [])
 
 
 class NormalLogTests(DebugTestCase):

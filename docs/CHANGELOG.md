@@ -18,7 +18,13 @@ Dieses Dokument wird bewusst knapp gehalten und bei kuenftigen Arbeiten fortgesc
   - **Neu:** Debug-Schalter im Tab "Settings" und `GET`/`PUT /api/admin/debug` fuer 1, 8, 24 Stunden oder bis zum Ausschalten; er ueberdauert einen Neustart, ein Hinweis auf jedem Tab zeigt ihn an. Solange er an ist, stehen Transkripte, Absender, Pfade und volle Fehlertexte in `logs/debug.log`. Ausschalten oder Ablauf loescht sie, die Texte im Verlauf und das behaltene Audio.
   - `debug_retain_history_audio` wirkt nur noch bei eingeschaltetem Debug.
   - `GET /v2/progress/{progress_id}` haelt beendete Auftraege 285 s statt 600 s (`ttl_seconds`).
-  - Der Start loescht liegen gebliebene temporaere Uploads (`genesis-whisper-input-*`), die aelter als 5 Minuten sind. `GET /v1/load` merkt sich Absender nur noch als Hash mit Zufallswert je Start.
+  - Wird der Dienst waehrend einer ffmpeg-Umwandlung beendet, bleibt die temporaere Kopie des Uploads (`genesis-whisper-input-*`) liegen. Der Dienst loescht sie jetzt beim Start und danach alle 10 s, sobald sie aelter als 285 s ist, also auch nach einem schnellen Neustart. Laufende Umwandlungen sind ausgenommen.
+  - Der Batch-Worker haelt nach dem letzten Auftrag Aufnahme und Transkript nicht mehr bis zum naechsten im Speicher.
+  - Aufgeraeumt wird vor dem Laden der Modelle, also auch dann, wenn ein Modell haengt oder der Start scheitert.
+  - Fehler, die niemand abfaengt (Threads, Hauptthread, `__del__`), stehen im Log des Dienstes nur noch mit Typ und Codestelle; den vollen Text gibt es nur bei Debug in `logs/debug.log`.
+  - API-Schluessel: Gespeichert und angezeigt wird nur noch der Tag der letzten Nutzung, nicht die Uhrzeit. Werte aelterer Versionen kuerzt der Start; `usage.last_used_at` in `GET /api/admin/api-keys` ist `2026-12-28` statt eines Zeitstempels.
+  - Rueckweg auf eine Version ohne den Schalter: vorher Debug ausschalten, siehe README ("Privacy and Debug Recording").
+  - `GET /v1/load` merkt sich Absender nur noch als Hash mit Zufallswert je Start.
   - Gemeinsames Modul `backend/g3_debug.py` (byteidentisch in den G3-Diensten). Tests: `tests/test_g3_debug.py`, `tests/test_g3_load_sender.py` (gemeinsam), `tests/test_debug_switch.py`, `tests/test_tls_route.py`.
 
 - **HTTPS kommt von selbst zurueck, `GET /health`, Rechte des Transkript-Logs (28.12.):**

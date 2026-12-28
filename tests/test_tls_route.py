@@ -114,10 +114,15 @@ class BothPortsTests(unittest.TestCase):
         cls.store.set_password("admin", "a-long-test-password")
         cls.starts: list[str] = []
         cls.batches: list[int] = []
+        cls.left_at_warmup: list[str] = []  # old recordings that were still there when a model loaded
 
         def transcribe(audio_batch, processing_key):
             cls.batches.append(len(audio_batch))
             return [f"samples {len(audio)} " + hashlib.sha256(audio.tobytes()).hexdigest() for audio in audio_batch]
+
+        def warm_up(name: str) -> None:
+            cls.starts.append(name)
+            cls.left_at_warmup += [path.name for path in (root / "transcription_log.jsonl", cls.orphan) if path.exists()]
 
         # The old transcript log and the debug files of this test never lie in the folder of the service.
         cls.root = root
@@ -145,7 +150,7 @@ class BothPortsTests(unittest.TestCase):
             mock.patch.object(server, "process_local_asr_batch", transcribe),
             mock.patch("sys.stderr", cls.log),
             mock.patch("sys.stdout", cls.log),
-            *(mock.patch.object(server, name, lambda name=name: cls.starts.append(name)) for name in WARMUPS),
+            *(mock.patch.object(server, name, lambda name=name: warm_up(name)) for name in WARMUPS),
         ]
         for patch in patches:
             patch.start()
@@ -303,6 +308,7 @@ class BothPortsTests(unittest.TestCase):
     def test_debug_off_leaves_no_trace_of_a_request_on_disk_or_in_the_log(self) -> None:
         self.assertFalse((self.root / "transcription_log.jsonl").exists())  # deleted by the start
         self.assertFalse(self.orphan.exists())  # as well
+        self.assertEqual(self.left_at_warmup, [])
         self._transcribe_on_both()
         with self._admin() as client:
             self.assertEqual(client.get("/api/admin/debug").json()["on"], False)

@@ -1235,7 +1235,8 @@ Purpose:
 
 Purpose:
 
-- lists client API key metadata
+- lists client API key metadata; `usage.last_used_at` is the day of the last use (`2026-12-28`, time zone of the server)
+  or `null`, never the time
 - plaintext tokens are never returned after creation
 
 ### `POST /api/admin/api-keys`
