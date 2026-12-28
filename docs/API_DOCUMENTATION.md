@@ -849,7 +849,7 @@ Response shape:
   "embedding": { "id": "ReDimNet2-B6" },
   "diarization": { "configured": true, "engine": "local", "model": "g3-whisper/seg3-redimnet2-v4" },
   "speaker_turns": { "supported": true, "embedding_model": "ReDimNet2-B6", "dimension": 192, "max_known_speakers": 16 },
-  "progress": { "supported": true, "header": "X-Progress-ID", "path": "/v2/progress/{progress_id}", "ttl_seconds": 600 }
+  "progress": { "supported": true, "header": "X-Progress-ID", "path": "/v2/progress/{progress_id}", "ttl_seconds": 285 }
 }
 ```
 
@@ -875,7 +875,7 @@ Ablauf:
 
 1. Der Client waehlt eine eigene ID (16-64 Zeichen `A-Z a-z 0-9 _ -`, z. B. eine UUID ohne Bindestriche) und sendet sie beim POST als Header `X-Progress-ID`. Die `request_id` der Antwort bleibt davon unberuehrt (weiter vom Server vergeben).
 2. Waehrend der POST laeuft, fragt er `GET /v2/progress/{progress_id}` mit demselben API-Key ab (Bearer oder `X-API-Key`; ohne konfigurierte Keys offen, die Admin-Session wie bei den anderen v2-Routen).
-3. Nach dem Ende bleibt der Eintrag noch `ttl_seconds` (600 s) mit `state` `completed` oder `failed` abrufbar, danach 404.
+3. Nach dem Ende bleibt der Eintrag noch `ttl_seconds` (285 s) mit `state` `completed` oder `failed` abrufbar, danach 404.
 
 Eine fehlende, fehlerhafte oder gerade von einem anderen laufenden Auftrag belegte ID ist kein Fehler: der POST laeuft normal, nur ohne Fortschritt (die Abfrage antwortet dann 404). Die Tabelle liegt im Speicher (hoechstens 256 Eintraege, ein Neustart leert sie) und haelt keine Inhalte, nur Zahlen.
 
@@ -1409,7 +1409,7 @@ Notes:
 - `cohere_language_detection` (strict boolean, default `true`) turns on language detection for Cohere with an effective language `auto` (see [Language detection on Cohere](#language-detection-on-cohere-auto)); off, Cohere 2.0 decodes `auto` with its own detection, results report `auto`, nothing is labelled and long files are not cut at language changes. `de` is only the label fallback when detection is on but unavailable or the audio is too short. The loaded Cohere 2.0 model is the detector, so there is no detection model to choose, download or load. Changing the key never reloads the ASR model (`model_reloaded` stays `false`). It is not a preset key, so loading a preset never turns detection off.
 - `redimnet_max_batch_size` (default `8`, allowed `1`/`2`/`4`/`8`; other numbers snap down to the next allowed value, a non-number falls back to `8`) is the largest ReDimNet CUDA batch for speaker clouds, verification and embeddings. The reserved pool scales with it (RTX 5090: 746 / 1442 / 2816 MiB for 2 / 4 / 8; 60-min diarization 23.2 s at 4 vs 19.6 s at 8). It applies on save without a restart: a loaded ReDimNet is re-warmed for the new buckets and its old pool released (`model_reloaded` stays `false`).
 - ReDimNet and MMS_FA alignment run on the `local_gpu_device` card like the ASR model; changing the device moves them on save.
-- `debug_retain_history_audio` defaults to `false`. When enabled, successful public API requests may retain their byte-identical original upload for the 25-row admin history; disabling it blocks access immediately and purges retained audio after active readers finish.
+- `debug_retain_history_audio` defaults to `false` and works only while debug recording is on (`GET /api/admin/debug`). Then successful public API requests may retain their byte-identical original upload for the 25-row admin history; disabling it or debug recording blocks access immediately and purges retained audio after active readers finish.
 - updates are partial merges; omitted fields keep their saved value, so older admin clients cannot remove newer settings
 - `local_gpu_device` `cuda:N` follows nvidia-smi numbering: the server sets `CUDA_DEVICE_ORDER=PCI_BUS_ID` (unless the environment sets it) before torch initialises CUDA; device options show index, name and memory size
 - a fresh install (no settings file) starts with the defaults (`local_model` `CohereLabs/cohere-transcribe-2.0`) plus the `24GB VRAM` preset and saves them; existing settings files are left alone
@@ -1673,14 +1673,15 @@ Status codes:
 
 Purpose:
 
-- returns aggregate summary metrics and the recent transcription history
+- returns aggregate summary metrics (counted since the server start) and the recent transcription history
 
 Response fields:
 
 - `summary.total_requests`
 - `summary.avg_total_duration_ms`
 - `summary.avg_transcription_duration_ms`
-- `history` with up to 25 recent log entries
+- `summary.failed_batches`
+- `history` with up to 25 entries of the last 5 minutes; while debug recording is on, the last 25 without a time limit
 
 History entry fields currently include:
 
@@ -1696,7 +1697,8 @@ History entry fields currently include:
 - `retry_of`
 - `retry_mode` (`transcript`, `transcript_embedding`, or `null`)
 - `debug_audio`
-- `transcript`
+- `transcript_chars` (length of the transcript)
+- `transcript` (only on entries made while debug recording is on; removed when it ends)
 - `voice_ident_requested`
 - `batched`
 - `segment_count`
@@ -1719,8 +1721,8 @@ diagnosing occasional latency spikes. `debug_audio` is a sanitized object such a
 Non-retained rows use `status: "not_retained"` and may report `disabled`,
 `not_captured`, `capture_in_progress`, `file_too_large`, `storage_quota`, or
 `capture_failed` as the reason.
-Neither this response nor `logs/transcription_log.jsonl` contains audio bytes, Base64 data,
-temporary filenames, or internal filesystem paths.
+This response never contains audio bytes, Base64 data, temporary filenames, or internal
+filesystem paths.
 
 ### `GET /api/admin/history/{history_id}/audio`
 
@@ -1733,7 +1735,7 @@ The response uses the original media type and a sanitized download filename. It 
 `Cache-Control: private, no-store` and `X-Content-Type-Options: nosniff`. Missing, evicted,
 disabled, or otherwise unavailable audio returns HTTP 404. Each original is limited to
 256 MiB, the complete debug store is limited to 2 GiB, and retained files are purged when
-they leave the 25 visible rows. Disabling debug capture immediately blocks new downloads;
+they leave the 25 visible rows. Disabling debug capture or debug recording immediately blocks new downloads;
 an already active download completes before its underlying file is removed.
 
 ### `POST /api/admin/history/{history_id}/retry`
@@ -1766,11 +1768,39 @@ same source returns HTTP 409, and a retained pure-embedding or diarization item 
 422. Retry and download leases keep the source file alive until the active operation finishes,
 even if the source row is evicted or capture is disabled meanwhile.
 
+### `GET /api/admin/debug`
+
+Purpose:
+
+- state of the debug switch. Off (the default), no transcript, sender or request path is written anywhere.
+
+```json
+{"on": true, "until": 1798480800, "records": "transcripts, sender (IP address), ..."}
+```
+
+`until` is a Unix time, `null` while debug is off or on without an end. `records` says what debug records.
+
+### `PUT /api/admin/debug`
+
+Purpose:
+
+- switches debug recording on or off at once; the answer is the new state as above
+
+```json
+{"on": true, "hours": 8}
+```
+
+`hours` is `1` (default), `8`, `24` or `null` (until it is switched off). `{"on": false}` deletes `logs/debug.log`, the
+texts in the history and the retained audio. Anything else is answered with `422`. Without a completed admin session
+both routes answer `401`.
+
 ### `GET /api/admin/queue`
 
 Purpose:
 
-- returns the current queue/worker snapshot plus recent batch history
+- returns the current queue/worker snapshot plus the batches and jobs of the last 5 minutes (without a time limit while
+  debug recording is on)
+- `last_error` and the `error` of an entry name the error type and code location, not the error text
 
 Response fields currently include:
 
@@ -1896,7 +1926,7 @@ Special case:
 - Whisper chunking currently uses the energy-based speech detector
 - Cohere uses the active saved language; with `auto` it decodes with its own language identification and, with language detection on, labels the language per request (see [Language detection on Cohere](#language-detection-on-cohere-auto)); the label falls back to `de` when detection is impossible or unavailable
 - For Cohere 2.0, the runtime loader completes an incomplete local snapshot (no token needed) before loading from the finished local snapshot.
-- admin benchmark and public transcription log into [`logs`](x:/dev/G3_WHISPER/logs)
-- optional history debug audio lives under `logs/debug-audio`, is never written into JSONL, and is purged on start, shutdown, or setting disable; capture time is reported separately and is excluded from pipeline phase timings
+- transcripts are written to disk (`logs/debug.log`) only while debug recording is on (`PUT /api/admin/debug`)
+- optional history debug audio lives under `logs/debug-audio`, is retained only while debug recording is on, and is purged on start, shutdown, setting disable or the end of debug recording; capture time is reported separately and is excluded from pipeline phase timings
 - the optional `GENESIS_GPU_LEASE_PATH` file lock can serialize CUDA phases with another colocated GPU process that honours the same lease; without it only each service's in-process locks apply
 - Diarisierung und `speaker_turns`: `segmentation_model_path` nennt einen pyannote-segmentation-3.0-Checkpoint (`pytorch_model.bin`); leer sucht der Server ihn im HF-Cache von `local_model_cache_path` (`models--pyannote--speaker-diarization-community-1/snapshots/*/segmentation/pytorch_model.bin`, dann `models--pyannote--segmentation-3.0`), danach in `HF_HUB_CACHE` bzw. `~/.cache/huggingface/hub`. Es wird nie etwas heruntergeladen. Das Modell (rund 6 MB Gewichte) folgt `local_gpu_device`. Der Checkpoint wird mit einem eingeschraenkten Unpickler gelesen, der ausser Tensoren nichts aus der Datei ausfuehrt; ein TorchScript-Archiv (`constants.pkl` oder `code/` im Zip, das `torch.load` sonst an `torch.jit.load` weiterreicht) wird vorher abgelehnt. Die Antwortform der Diarisierung ist die des frueheren G3_DIA `/v2/diarize`. Beim Start wird seg-3.0 geladen und einmal gerechnet und ReDimNet fuer 1,5-s-Fenster vorgewaermt, dazu immer die FP16-Kopie von ReDimNet mit ihren drei Fensterformen und die numba-Viterbi-Schleife (ohne numba die bitgleiche numpy-Schleife); mit `speaker_turns_enabled` zusaetzlich MMS_FA (rund 0,6 GB FP16 dauerhaft) und Silero, beide nur aus lokalen Dateien. Alle GPU-Phasen laufen in Scheiben unter der GPU-Sperre (seg-3.0: 128 Chunks, ReDimNet: 64 Fenster je Halten, die Diarisierungsfenster 48 s Audio je Halten), die CPU-Arbeit in Worker-Threads; das Freigeben des CUDA-Pools nach 5 s Ruhe bleibt unveraendert.

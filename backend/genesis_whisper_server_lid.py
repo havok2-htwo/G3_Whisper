@@ -30,6 +30,8 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence
 import numpy as np
 import torch
 
+from . import g3_debug
+from .genesis_whisper_server_debug import describe_error
 from .genesis_whisper_server_globals import (
     COHERE_FALLBACK_LANGUAGE,
     COHERE_LANGUAGE_CODES,
@@ -665,7 +667,7 @@ async def decide_item_languages(gpu_lock: asyncio.Lock, items: Sequence[np.ndarr
         except Exception as exc:
             print(
                 f"[WARNUNG-LID] Spracherkennung fehlgeschlagen, Sprach-Labels fallen auf "
-                f"'{COHERE_FALLBACK_LANGUAGE}' zurueck: {exc}",
+                f"'{COHERE_FALLBACK_LANGUAGE}' zurueck: {describe_error(exc)}",
                 file=sys.stderr,
             )
             warnings.append(unavailable_warning(str(exc)))
@@ -770,7 +772,7 @@ async def decide_transcript_items(
         except Exception as exc:
             print(
                 f"[WARNUNG-LID] Spracherkennung fehlgeschlagen, Sprach-Labels fallen auf "
-                f"'{COHERE_FALLBACK_LANGUAGE}' zurueck: {exc}",
+                f"'{COHERE_FALLBACK_LANGUAGE}' zurueck: {describe_error(exc)}",
                 file=sys.stderr,
             )
             warnings.append(unavailable_warning(str(exc)))
@@ -878,12 +880,16 @@ def _transcript_chunks(
 
 
 def log_decision(decision: LanguageDecision, confidences: Sequence[str]) -> None:
-    shown = list(confidences[:12]) + (["..."] if len(confidences) > 12 else [])
-    print(
-        f"[INFO-LID] {decision.model}: {decision.source} -> {decision.language} "
-        f"(Sekunden {', '.join(f'{code}={value:.1f}' for code, value in sorted(decision.seconds.items()))}; "
-        f"Konfidenz {' '.join(shown)}; {decision.duration_ms} ms)",
-        file=sys.stderr,
+    """One line per request, therefore only in debug.log and only while debug is on."""
+
+    g3_debug.write(
+        "language_detection",
+        model=decision.model,
+        source=decision.source,
+        language=decision.language,
+        seconds={code: round(value, 1) for code, value in sorted(decision.seconds.items())},
+        confidences=list(confidences),
+        duration_ms=decision.duration_ms,
     )
 
 

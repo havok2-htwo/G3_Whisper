@@ -532,6 +532,14 @@ class LoginRateLimiter:
         with self._lock:
             self._attempts.pop(key, None)
 
+    def prune(self) -> None:
+        """Forget the addresses without an attempt inside the window, also when nobody logs in any more."""
+        now = time.monotonic()
+        with self._lock:
+            for key in list(self._attempts):
+                if not self._recent_locked(key, now):
+                    del self._attempts[key]
+
     def reset(self) -> None:
         with self._lock:
             self._attempts.clear()

@@ -27,6 +27,7 @@ from typing import Any, Mapping, Sequence
 import numpy as np
 import torch
 
+from .genesis_whisper_server_debug import describe_error
 from .genesis_whisper_server_gpu import shared_gpu_lease
 from .genesis_whisper_server_turn_gate import clean_segment_text
 from .genesis_whisper_server_vid import EmbeddedVoiceWindow, VoiceWindow, embed_voice_windows, resolve_local_device
@@ -623,7 +624,7 @@ def align_chunk_slice(
             try:
                 spans = aligner(emission[0], tokenizer([norm for _, norm in pairs]))
             except Exception as exc:  # alignment must never kill the request
-                print(f"[WARNUNG-WXC] Alignment von Chunk {index} fehlgeschlagen: {exc}", file=sys.stderr)
+                print(f"[WARNUNG-WXC] Alignment von Chunk {index} fehlgeschlagen: {describe_error(exc)}", file=sys.stderr)
                 continue
             ratio = clip.size(1) / emission.size(1)
             for (orig, _), span in zip(pairs, spans):

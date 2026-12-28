@@ -9,17 +9,32 @@ from typing import Union
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse, HTMLResponse
 
+from . import g3_debug
 from .g3_load import install_load_meter
 from .g3_tls import add_tls_route, run_server
 from .genesis_whisper_server_admin import create_admin_api, serving_state
 from .genesis_whisper_server_api import create_api, process_local_asr_batch
-from .genesis_whisper_server_batching import WhisperBatchManager
-from .genesis_whisper_server_auth import authorize_api_key
-from .genesis_whisper_server_globals import batch_runtime_state, batch_state_lock, current_settings
-from .genesis_whisper_server_history import reset_history_audio_store, shutdown_history_audio_store
+from .genesis_whisper_server_audio import remove_orphaned_inputs
+from .genesis_whisper_server_batching import WhisperBatchManager, prune_recent
+from .genesis_whisper_server_auth import authorize_api_key, login_rate_limiter, require_admin
+from .genesis_whisper_server_globals import (
+    LEGACY_LOG_FILE,
+    LOGS_DIR,
+    batch_runtime_state,
+    batch_state_lock,
+    current_settings,
+)
+from .genesis_whisper_server_history import (
+    drop_debug_details,
+    history_audio_wanted,
+    prune_history,
+    reset_history_audio_store,
+    shutdown_history_audio_store,
+)
 from .genesis_whisper_server_gpu import BACKGROUND, INTERACTIVE, PriorityGpuLock, run_blocking_gpu_phase
 from .genesis_whisper_server_models import served_model_ids
 from .genesis_whisper_server_presets import FIRST_START_PRESET, load_settings_or_first_start_preset
+from .genesis_whisper_server_progress import registry as progress_registry
 from .genesis_whisper_server_v2 import create_v2_api, create_v2_capabilities_api
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -92,7 +107,7 @@ def _warmup_one_model(model_id: str, settings: dict, audio, audio_label: str) ->
                 return
 
             text = transcribe_local_asr(audio, language=language, model_id=model_id)
-        print(f"[WARMUP] '{model_id}' fertig. Beispiel-Transkript: {str(text)[:80]!r}", file=sys.stderr)
+        print(f"[WARMUP] '{model_id}' fertig, Beispiel-Transkript mit {len(text)} Zeichen.", file=sys.stderr)
         # The CUDA graphs are captured in load_local_asr_model on this GPU thread; this only reports them.
         graph_stats = get_cohere_v2_graph_stats(model_id)
         if graph_stats and graph_stats.get("graphs"):
@@ -217,9 +232,8 @@ async def startup_server(app: FastAPI):
             f"Erster Start: keine gespeicherten Einstellungen, Preset '{FIRST_START_PRESET}' angewendet und gespeichert.",
             file=sys.stderr,
         )
-    reset_history_audio_store(
-        enabled=current_settings.get("debug_retain_history_audio", False) is True,
-    )
+    reset_history_audio_store(enabled=history_audio_wanted())
+    remove_orphaned_inputs()
     print(
         f"Geladene Start-Konfiguration: "
         f"Lokales ASR-Modell='{current_settings['local_model']}', "
@@ -267,9 +281,27 @@ async def shutdown_server(app: FastAPI):
 async def lifespan(app: FastAPI):
     await startup_server(app)
     try:
+        g3_debug.start()
         yield
     finally:
         await shutdown_server(app)
+        g3_debug.stop()
+
+
+def configure_debug(folder: Union[str, Path] = LOGS_DIR, legacy_log: Union[str, Path] = LEGACY_LOG_FILE) -> None:
+    """The debug switch of this service (g3_debug.py). Reads the state only; the cleanup runs from the start on."""
+    g3_debug.configure(
+        folder,
+        records="transcripts, sender (IP address), request paths, times and durations, detected languages, full error "
+                "texts (they can contain file names), and the uploaded audio if \"Keep the original audio\" is on",
+        prune=[prune_history, prune_recent],
+        on_off=[drop_debug_details],
+        always=[login_rate_limiter.prune, progress_registry.prune],
+        legacy_files=[legacy_log],
+    )
+
+
+configure_debug()
 
 
 app = FastAPI(title="G3 Whisper API", lifespan=lifespan)
@@ -302,6 +334,8 @@ install_load_meter(
 )
 # GET /v1/tls (shared G3 TLS access, schema 1): the optional HTTPS port and its certificate. No key: public data only.
 add_tls_route(app)
+# GET/PUT /api/admin/debug (shared G3 debug switch).
+g3_debug.add_debug_routes(app, authorize=require_admin)
 
 
 @app.get("/health")
@@ -481,4 +515,7 @@ if __name__ == "__main__":
     print("Admin: http://127.0.0.1:7861/admin", file=sys.stderr)
     print("API: POST http://127.0.0.1:7861/transcribe/", file=sys.stderr)
     # uvicorn.run, plus the HTTPS port when G3_TLS_ENABLED is set (off by default).
-    run_server(app, service="whisper", host="0.0.0.0", port=7861, tls_dir=PROJECT_ROOT / "logs" / "tls")
+    # access_log=False: g3_debug writes the access lines of both ports, only while debug is on.
+    run_server(
+        app, service="whisper", host="0.0.0.0", port=7861, tls_dir=PROJECT_ROOT / "logs" / "tls", access_log=False
+    )

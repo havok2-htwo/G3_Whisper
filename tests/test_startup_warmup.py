@@ -67,6 +67,18 @@ class StartupWarmupTests(unittest.TestCase):
         self.assertIs(audio, decoded)
         self.assertEqual(label, "Testaudio_02.wav")
 
+    def test_the_log_shows_the_length_of_the_sample_transcript_not_its_text(self) -> None:
+        with (
+            self._missing_sample(),
+            mock.patch.object(engine, "load_local_asr_model", return_value=True),
+            mock.patch.object(engine, "transcribe_local_asr", return_value="canary words"),
+            mock.patch.object(engine, "get_cohere_v2_graph_stats", return_value=None),
+            contextlib.redirect_stderr(io.StringIO()) as log,
+        ):
+            server._warmup_local_asr()
+        self.assertIn("12 Zeichen", log.getvalue())
+        self.assertNotIn("canary", log.getvalue())
+
     def test_warmup_loads_and_transcribes_without_the_sample_file(self) -> None:
         with (
             self._missing_sample(),

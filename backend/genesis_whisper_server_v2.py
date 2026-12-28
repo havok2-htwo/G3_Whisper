@@ -25,6 +25,7 @@ from .genesis_whisper_server_audio import get_audio_duration_seconds, load_audio
 from .genesis_whisper_server_auth import authorize_api_key, get_auth_store
 from .genesis_whisper_server_batching import served_model_id
 from .genesis_whisper_server_chunking import combine_transcription_chunks, split_audio_for_whisper
+from .genesis_whisper_server_debug import describe_error
 from .genesis_whisper_server_diarization_engine import (
     LOCAL_WINDOW_FILTER,
     SPEAKER_TURNS_MAX_AUDIO_S,
@@ -48,7 +49,7 @@ from .genesis_whisper_server_globals import (
     uses_parakeet_backend,
     uses_whole_audio_backend,
 )
-from .genesis_whisper_server_history import append_history_entry, capture_history_audio
+from .genesis_whisper_server_history import append_history_entry, capture_history_audio, history_audio_wanted
 from .genesis_whisper_server_lid import (
     LID_MAX_POOL_SECONDS,
     LID_MIN_SPEECH_SECONDS,
@@ -864,7 +865,7 @@ async def _detect_speaker_languages(
         except Exception as exc:
             print(
                 f"[WARNUNG-LID] Sprecher-Spracherkennung fehlgeschlagen, Sprach-Labels fallen auf "
-                f"'{COHERE_FALLBACK_LANGUAGE}' zurueck: {exc}",
+                f"'{COHERE_FALLBACK_LANGUAGE}' zurueck: {describe_error(exc)}",
                 file=sys.stderr,
             )
             warnings.append(unavailable_warning(str(exc)))
@@ -1217,7 +1218,7 @@ async def _transcribe_with_speaker_turns(
             found = await compute_section_turns(lock, audio, known_speakers)
             return found, None, round((time.monotonic() - started) * 1000)
         except Exception as exc:
-            print(f"[WARNUNG-TURNS] speaker_turns fehlgeschlagen, Transkript bleibt: {exc}", file=sys.stderr)
+            print(f"[WARNUNG-TURNS] speaker_turns fehlgeschlagen, Transkript bleibt: {describe_error(exc)}", file=sys.stderr)
             return None, exc, round((time.monotonic() - started) * 1000)
 
     (text, transcription_ms, _, model_id, decision), (turns, turns_error, turns_ms) = await asyncio.gather(
@@ -1243,7 +1244,7 @@ async def _transcribe_with_speaker_turns(
             if not words:
                 warnings.append({"code": "SPEAKER_TURNS_WORDS_UNALIGNED"})
         except Exception as exc:
-            print(f"[WARNUNG-TURNS] Wortzeiten fehlgeschlagen: {exc}", file=sys.stderr)
+            print(f"[WARNUNG-TURNS] Wortzeiten fehlgeschlagen: {describe_error(exc)}", file=sys.stderr)
             warnings.append({"code": "SPEAKER_TURNS_WORDS_UNALIGNED", "message": str(exc)[:300]})
         timings["alignment"] = round((time.monotonic() - align_started) * 1000)
     wire = turns_to_wire(assign_section_words(turns, words))
@@ -1400,7 +1401,7 @@ async def _process_diarization(
         except Exception as exc:
             # The legacy per-turn path is the safety net: a WXC failure must
             # degrade the result quality, never the request.
-            print(f"[WARNUNG-WXC] Pipeline fehlgeschlagen, Fallback auf Turn-Pfad: {exc}", file=sys.stderr)
+            print(f"[WARNUNG-WXC] Pipeline fehlgeschlagen, Fallback auf Turn-Pfad: {describe_error(exc)}", file=sys.stderr)
             wxc_fallback_warning = {"code": "WXC_FALLBACK", "message": str(exc)[:300]}
     if pipeline_mode != "wxc" or wxc_fallback_warning is not None:
         transcript_segments, transcription_ms, asr_model_id = await _transcribe_turns(
@@ -1906,9 +1907,7 @@ def create_v2_api(app: FastAPI) -> FastAPI:
                 embedding_ms,
                 transcript_text,
             )
-            with settings_lock:
-                retain_history_audio = current_settings.get("debug_retain_history_audio", False) is True
-            if retain_history_audio:
+            if history_audio_wanted():
                 try:
                     await asyncio.to_thread(
                         capture_history_audio,
@@ -1920,7 +1919,7 @@ def create_v2_api(app: FastAPI) -> FastAPI:
                 except Exception as exc:
                     # Retention is diagnostic-only and must never invalidate a
                     # successful production request.
-                    print(f"[V2-WARNUNG] Debug-Audio konnte nicht gespeichert werden: {exc}", file=sys.stderr)
+                    print(f"[V2-WARNUNG] Debug-Audio konnte nicht gespeichert werden: {describe_error(exc)}", file=sys.stderr)
             progress_status = "completed"
             return _success_response(
                 request_id,

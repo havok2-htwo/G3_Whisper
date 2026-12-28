@@ -135,7 +135,7 @@ audio. Old model files are not deleted automatically from an existing volume.
 | Volume             | Mount         | Contents                                 |
 |--------------------|---------------|------------------------------------------|
 | `whisper_models`   | `/app/models` | ASR and verified ReDimNet2 model cache   |
-| `whisper_logs`     | `/app/logs`   | Settings JSON, transcription log, HTTPS certificate |
+| `whisper_logs`     | `/app/logs`   | Settings JSON, debug log (only while debug is on), HTTPS certificate |
 | `omnivoice_models` | `/app/models` | OmniVoice HF model cache                  |
 | `omnivoice_data`   | `/app/data`   | Runtime settings, voice profiles, secrets, HTTPS certificate |
 

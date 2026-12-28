@@ -1,5 +1,9 @@
 """Thread-safe in-memory history and short-lived debug-audio retention.
 
+An entry leaves the history 5 minutes after its request ended, and it holds the length of the transcript, not the
+transcript. Only while debug is on (g3_debug) do entries stay, with their transcripts. The original upload is kept
+only while debug is on and the setting ``debug_retain_history_audio`` asks for it.
+
 The module deliberately keeps filesystem paths and blob identifiers out of history
 entries.  Routes may acquire a :class:`HistoryAudioLease` for the short period in
 which they need to stream or decode a retained upload.  A lease pins the file so a
@@ -23,13 +27,23 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, BinaryIO
 
-from .genesis_whisper_server_globals import LOGS_DIR, history_lock, transcription_history
+from . import g3_debug
+from .genesis_whisper_server_globals import (
+    LOGS_DIR,
+    current_settings,
+    history_lock,
+    settings_lock,
+    transcription_history,
+)
 
 
 VISIBLE_HISTORY_LIMIT = 25
 COPY_CHUNK_BYTES = 1024 * 1024
 MAX_DEBUG_AUDIO_FILE_BYTES = 256 * 1024 * 1024
 MAX_DEBUG_AUDIO_TOTAL_BYTES = 2 * 1024 * 1024 * 1024
+
+# time.monotonic() at the end of the request, only inside the history.
+ENDED_AT = "_ended_at"
 
 _SAFE_CONTENT_TYPE = re.compile(r"^[A-Za-z0-9!#$&^_.+\-]+/[A-Za-z0-9!#$&^_.+\-]+$")
 _CONTROL_CHARACTERS = re.compile(r"[\x00-\x1f\x7f]")
@@ -59,6 +73,9 @@ def _safe_content_type(value: str | None) -> str:
     if len(normalized) <= 127 and _SAFE_CONTENT_TYPE.fullmatch(normalized):
         return normalized
     return "application/octet-stream"
+
+
+_AVERAGED = ("total_duration_ms", "transcription_duration_ms")
 
 
 @dataclass
@@ -162,6 +179,9 @@ class HistoryDebugAudioStore:
         self._reserved_bytes = 0
         self._stored_bytes = 0
         self._active_retries: set[str] = set()
+        # Sums since the start: the averages of the dashboard outlive the entries.
+        self._requests = 0
+        self._duration_sums: dict[str, list[float]] = {key: [0, 0.0] for key in _AVERAGED}
 
     @property
     def enabled(self) -> bool:
@@ -188,7 +208,7 @@ class HistoryDebugAudioStore:
         stored_entry = entry if isinstance(entry, MutableMapping) else dict(entry)
         # Debug-audio storage details live exclusively in this store.  Scrubbing
         # known legacy/internal keys here also keeps callers from accidentally
-        # forwarding a local path to the JSONL logger after append returns.
+        # forwarding a local path to debug.log after append returns.
         for unsafe_key in ("debug_audio", "debug_audio_path", "audio_path", "blob_id"):
             stored_entry.pop(unsafe_key, None)
         with self._history_lock:
@@ -205,7 +225,15 @@ class HistoryDebugAudioStore:
                     history_id = self._new_history_id_locked(existing_ids)
                     stored_entry["history_id"] = history_id
 
-                self._history.appendleft(stored_entry)
+                kept = {**stored_entry, ENDED_AT: time.monotonic()}
+                text = kept.pop("transcript", None)
+                if text is not None:
+                    kept["transcript_chars"] = len(text)
+                    # Asked under the lock: drop_transcripts() runs after debug went off and finds every text.
+                    if g3_debug.is_on():
+                        kept["transcript"] = text
+                self._history.appendleft(kept)
+                self._count_locked(kept)
                 self._records[history_id] = {
                     "status": "not_captured" if self._enabled else "disabled"
                 }
@@ -213,6 +241,35 @@ class HistoryDebugAudioStore:
                     self._attach_blob_locked(history_id, existing_blob_id)
                 self._sync_visible_locked()
                 return history_id
+
+    def _count_locked(self, entry: Mapping[str, Any]) -> None:
+        self._requests += 1
+        for key, sums in self._duration_sums.items():
+            if entry.get(key) is not None:
+                sums[0] += 1
+                sums[1] += entry[key]
+
+    def summary(self) -> dict[str, Any]:
+        """Number and mean durations of the requests since the start."""
+        with self._history_lock:
+            with self._lock:
+                return {
+                    "total_requests": self._requests,
+                    **{f"avg_{key}": round(total / count, 2) if count else None
+                       for key, (count, total) in self._duration_sums.items()},
+                }
+
+    def prune(self, max_age_s: float) -> None:
+        """Forget the entries whose request ended more than max_age_s ago."""
+        with self._history_lock:
+            with self._lock:
+                g3_debug.drop_ended(self._history, lambda entry: entry.get(ENDED_AT), max_age_s)
+                self._sync_visible_locked()
+
+    def drop_transcripts(self) -> None:
+        with self._history_lock:
+            for entry in self._history:
+                entry.pop("transcript", None)
 
     def snapshot(self, limit: int = VISIBLE_HISTORY_LIMIT) -> list[dict[str, Any]]:
         requested_limit = max(0, min(int(limit), self._visible_limit))
@@ -611,6 +668,7 @@ class HistoryDebugAudioStore:
 
     def _sanitize_entry_locked(self, entry: Mapping[str, Any]) -> dict[str, Any]:
         sanitized = copy.deepcopy(dict(entry))
+        sanitized.pop(ENDED_AT, None)
         sanitized.pop("debug_audio_path", None)
         sanitized.pop("audio_path", None)
         sanitized.pop("blob_id", None)
@@ -719,11 +777,40 @@ _history_audio_store = HistoryDebugAudioStore(
 )
 
 
-def set_history_audio_enabled(enabled: bool) -> None:
-    _history_audio_store.set_enabled(enabled)
+_audio_switch_lock = threading.Lock()
+
+
+def history_audio_wanted() -> bool:
+    """The setting alone keeps no audio: debug has to be on as well."""
+    with settings_lock:
+        setting = current_settings.get("debug_retain_history_audio", False) is True
+    return setting and g3_debug.is_on()
+
+
+def sync_history_audio() -> None:
+    """Follow the setting and the debug switch. Off deletes the retained audio at once."""
+    with _audio_switch_lock:  # an answer from before the switch must not overtake the one after it
+        wanted = history_audio_wanted()
+        if wanted != _history_audio_store.enabled:
+            _history_audio_store.set_enabled(wanted)
+
+
+def drop_debug_details() -> None:
+    """Debug ended, or the service started with debug off: no transcript and no audio stays."""
+    _history_audio_store.drop_transcripts()
+    sync_history_audio()
+
+
+def prune_history(max_age_s: float) -> None:
+    _history_audio_store.prune(max_age_s)
+
+
+def get_history_summary() -> dict[str, Any]:
+    return _history_audio_store.summary()
 
 
 def append_history_entry(entry: MutableMapping[str, Any] | Mapping[str, Any], *, existing_blob_id: str | None = None) -> str:
+    sync_history_audio()
     return _history_audio_store.append(entry, existing_blob_id=existing_blob_id)
 
 
@@ -783,11 +870,15 @@ __all__ = [
     "attach_history_audio",
     "begin_history_retry",
     "capture_history_audio",
+    "drop_debug_details",
     "end_history_retry",
     "get_history_entry",
     "get_history_snapshot",
+    "get_history_summary",
+    "history_audio_wanted",
+    "prune_history",
     "purge_history_audio",
     "reset_history_audio_store",
-    "set_history_audio_enabled",
     "shutdown_history_audio_store",
+    "sync_history_audio",
 ]

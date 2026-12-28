@@ -1,8 +1,11 @@
 import io
 import os
+import re
 import shutil
+import stat
 import subprocess
 import tempfile
+import time
 from contextlib import contextmanager
 from pathlib import Path
 from typing import BinaryIO, Iterator, Optional
@@ -56,6 +59,39 @@ def _resample_in_chunks(audio_data: np.ndarray, source_rate: int, target_rate: i
     return np.asarray(resampled[:expected_length], dtype=np.float32)
 
 
+INPUT_PREFIX = "genesis-whisper-input-"
+# The names tempfile makes from the prefix and _safe_temp_suffix, nothing else.
+_INPUT_NAME = re.compile(re.escape(INPUT_PREFIX) + r"[a-z0-9_]{8}\.\w{1,10}")
+ORPHANED_INPUT_AGE_S = 300.0
+
+
+def remove_orphaned_inputs() -> int:
+    """Delete the upload copies (_seekable_ffmpeg_input) a killed process left in the temp directory; at the start.
+
+    Only files of this service with exactly such a name, of the same user and older than 5 minutes; links are left
+    alone."""
+
+    removed = 0
+    oldest = time.time() - ORPHANED_INPUT_AGE_S
+    try:
+        with os.scandir(tempfile.gettempdir()) as entries:
+            names = [entry.path for entry in entries if _INPUT_NAME.fullmatch(entry.name)]
+    except OSError:
+        return 0
+    for path in names:
+        try:
+            info = os.lstat(path)
+            if not stat.S_ISREG(info.st_mode) or info.st_mtime > oldest:
+                continue
+            if hasattr(os, "getuid") and info.st_uid != os.getuid():
+                continue
+            os.unlink(path)
+            removed += 1
+        except OSError:
+            continue
+    return removed
+
+
 def _safe_temp_suffix(filename: str) -> str:
     suffix = Path(filename).suffix.lower()
     if 1 < len(suffix) <= 11 and suffix[1:].isalnum():
@@ -78,7 +114,7 @@ def _seekable_ffmpeg_input(audio_file: BinaryIO, filename: str) -> Iterator[str]
             audio_file.seek(0, os.SEEK_SET)
             with tempfile.NamedTemporaryFile(
                 mode="wb",
-                prefix="genesis-whisper-input-",
+                prefix=INPUT_PREFIX,
                 suffix=_safe_temp_suffix(filename),
                 delete=False,
             ) as temp_file:

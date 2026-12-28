@@ -29,6 +29,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence
 import numpy as np
 
 from . import genesis_whisper_server_wxc as _wxc
+from .genesis_whisper_server_debug import describe_error
 from .genesis_whisper_server_globals import current_settings, settings_lock
 from . import genesis_whisper_server_progress as progress
 from .genesis_whisper_server_gpu import run_sliced_gpu_phase
@@ -321,7 +322,7 @@ def _section_silero(samples: np.ndarray) -> Optional[np.ndarray]:
     try:
         return _wxc.silero_frame_probs(samples)
     except Exception as exc:
-        print(f"[WARNUNG-TURNS] Silero fuer die Fensterauswahl fehlgeschlagen, seg-3.0-Maske stattdessen: {exc}",
+        print(f"[WARNUNG-TURNS] Silero fuer die Fensterauswahl fehlgeschlagen, seg-3.0-Maske stattdessen: {describe_error(exc)}",
               file=sys.stderr)
         return None
 

@@ -73,7 +73,9 @@ export type HistoryEntry = {
   total_duration_ms: number | null;
   transcription_duration_ms: number | null;
   voice_vector_duration_ms: number | null;
+  // Only while debug recording is on; otherwise just the length.
   transcript?: string;
+  transcript_chars?: number;
   batched?: boolean;
   segment_count?: number;
   retry_of: string | null;
@@ -609,6 +611,22 @@ export async function downloadHistoryAudio(historyId: string, fallbackFilename?:
       fallback,
     ),
   };
+}
+
+// --- Debug switch (shared G3 contract, backend/g3_debug.py) ---
+export type DebugHours = 1 | 8 | 24 | null; // null: until switched off
+export type DebugState = {
+  on: boolean;
+  until: number | null; // Unix seconds; null while on: until switched off
+  records: string;
+};
+
+export async function getDebug(signal?: AbortSignal) {
+  return requestJson<DebugState>("/api/admin/debug", { method: "GET", signal });
+}
+
+export async function setDebug(on: boolean, hours: DebugHours) {
+  return requestJson<DebugState>("/api/admin/debug", { method: "PUT", body: JSON.stringify(on ? { on, hours } : { on }) });
 }
 
 export async function getQueue(signal?: AbortSignal) {

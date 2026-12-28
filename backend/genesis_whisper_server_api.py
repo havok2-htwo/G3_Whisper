@@ -9,18 +9,19 @@ import numpy as np
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import JSONResponse
 
+from . import g3_debug
 from .genesis_whisper_server_audio import get_audio_duration_seconds, load_audio_file
 from .genesis_whisper_server_auth import authorize_api_key, get_auth_store
 from .genesis_whisper_server_batching import ModelFailoverError, served_model_id
 from .genesis_whisper_server_chunking import combine_transcription_chunks, split_audio_for_whisper
+from .genesis_whisper_server_debug import describe_error
 from .genesis_whisper_server_globals import (
     current_settings,
     get_effective_transcription_language,
     language_detection_applies,
-    settings_lock,
     uses_whole_audio_backend,
 )
-from .genesis_whisper_server_history import append_history_entry, capture_history_audio
+from .genesis_whisper_server_history import append_history_entry, capture_history_audio, history_audio_wanted
 from .genesis_whisper_server_local_asr_engine import (
     get_last_local_asr_load_error,
     load_local_asr_model,
@@ -211,16 +212,11 @@ def create_api(app: FastAPI) -> FastAPI:
             v_start = time.monotonic()
             try:
                 async with local_gpu_lock:
-                    print("[API-INFO] Generiere ReDimNet2-Stimm-Vektor...", file=sys.stderr)
                     vector_np = await run_blocking_gpu_phase(generate_voice_vector, audio_data)
                 voice_vector = vector_np.tolist()
                 voice_vector_duration_ms = round((time.monotonic() - v_start) * 1000)
-                print(
-                    f"[API-INFO] Stimm-Vektor erfolgreich generiert in {voice_vector_duration_ms}ms.",
-                    file=sys.stderr,
-                )
             except Exception as exc:
-                print(f"[API-FEHLER] Stimm-Vektor-Generierung fehlgeschlagen: {exc}", file=sys.stderr)
+                print(f"[API-FEHLER] Stimm-Vektor-Generierung fehlgeschlagen: {describe_error(exc)}", file=sys.stderr)
                 voice_vector = None
                 voice_vector_duration_ms = round((time.monotonic() - v_start) * 1000)
 
@@ -252,9 +248,7 @@ def create_api(app: FastAPI) -> FastAPI:
         append_history_entry(log_entry)
         log_transcription(log_entry)
 
-        with settings_lock:
-            retain_history_audio = current_settings.get("debug_retain_history_audio", False) is True
-        if retain_history_audio:
+        if history_audio_wanted():
             try:
                 await asyncio.to_thread(
                     capture_history_audio,
@@ -266,7 +260,7 @@ def create_api(app: FastAPI) -> FastAPI:
             except Exception as exc:
                 # Debug retention must never turn an otherwise valid
                 # transcription into an API error.
-                print(f"[API-WARNUNG] Debug-Audio konnte nicht gespeichert werden: {exc}", file=sys.stderr)
+                print(f"[API-WARNUNG] Debug-Audio konnte nicht gespeichert werden: {describe_error(exc)}", file=sys.stderr)
 
         if api_key_id:
             get_auth_store().record_api_key_usage(api_key_id, get_audio_duration_seconds(audio_data))
@@ -283,7 +277,7 @@ def create_api(app: FastAPI) -> FastAPI:
             response_data["voice_vector_duration_ms"] = voice_vector_duration_ms
 
         if await request.is_disconnected():
-            print("[API WARNUNG] Client hat die Verbindung getrennt, bevor die Antwort gesendet werden konnte.", file=sys.stderr)
+            g3_debug.write("client_disconnected", history_id=request_id)
             return
 
         return response_data

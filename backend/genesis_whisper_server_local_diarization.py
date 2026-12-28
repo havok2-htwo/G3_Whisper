@@ -48,6 +48,8 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterator, Mapping, Optional, Sequence
 
 import numpy as np
+
+from .genesis_whisper_server_debug import describe_error
 from scipy.cluster.hierarchy import fcluster, linkage
 
 
@@ -282,7 +284,7 @@ def viterbi_nb(score: np.ndarray, penalty: float, free: Optional[np.ndarray] = N
     try:
         return _viterbi_nb(np.ascontiguousarray(score), pen)
     except Exception as exc:  # pragma: no cover - environment specific
-        print(f"[WARNUNG-DIAR] numba-Viterbi nicht nutzbar, numpy-Schleife stattdessen: {exc}", file=sys.stderr)
+        print(f"[WARNUNG-DIAR] numba-Viterbi nicht nutzbar, numpy-Schleife stattdessen: {describe_error(exc)}", file=sys.stderr)
         _viterbi_nb = None
         return viterbi(score, penalty, free)
 

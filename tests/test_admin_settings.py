@@ -269,7 +269,7 @@ class AdminSettingsTests(unittest.TestCase):
         endpoint = self._endpoint("/api/admin/settings", "PUT")
         admin.current_settings["debug_retain_history_audio"] = True
 
-        with mock.patch.object(admin, "set_history_audio_enabled") as set_enabled:
+        with mock.patch.object(admin, "sync_history_audio") as sync:
             response = asyncio.run(
                 endpoint(
                     admin.AdminSettingsPayload(debug_retain_history_audio=False),
@@ -278,7 +278,7 @@ class AdminSettingsTests(unittest.TestCase):
             )
 
         self.assertFalse(response["settings"]["debug_retain_history_audio"])
-        set_enabled.assert_called_once_with(False)
+        sync.assert_called_once_with()
 
     # --- The removed G3_DIA integration: old clients and old settings files keep working -----------------------
 

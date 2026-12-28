@@ -5,10 +5,10 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from dotenv import load_dotenv
 
+from . import g3_debug
 from .genesis_whisper_server_globals import (
     COHERE_V2_MODEL_ID,
     LOCAL_ASR_MODEL_MAP,
-    LOG_FILE,
     LOGS_DIR,
     PROJECT_ROOT,
     SETTINGS_FILE,
@@ -432,15 +432,6 @@ def save_settings(settings: Dict[str, Any]) -> Dict[str, Any]:
     return normalized
 
 
-def _open_private(path: str, flags: int) -> int:
-    """open() opener: a new file is readable by the service account only (0600), an existing one keeps its rights."""
-    return os.open(path, flags, 0o600)
-
-
-def log_transcription(log_data: Dict[str, Any]):
-    try:
-        os.makedirs(LOGS_DIR, exist_ok=True)
-        with open(LOG_FILE, "a", encoding="utf-8", opener=_open_private) as file_obj:
-            file_obj.write(json.dumps(log_data) + "\n")
-    except IOError as exc:
-        print(f"[FEHLER] Konnte Log-Eintrag nicht schreiben: {exc}", file=sys.stderr)
+def log_transcription(log_data: Dict[str, Any]) -> None:
+    """The transcript with its sender and times goes to debug.log while debug is on, else nowhere."""
+    g3_debug.write("transcript", **log_data)

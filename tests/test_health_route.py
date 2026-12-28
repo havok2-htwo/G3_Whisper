@@ -1,10 +1,6 @@
-"""GET /health on the real G3_WHISPER app: JSON before the catch-all route, public, always 200, nothing secret; and the
-rights of a new transcription log."""
+"""GET /health on the real G3_WHISPER app: JSON before the catch-all route, public, always 200, nothing secret."""
 from __future__ import annotations
 
-import json
-import os
-import stat
 import tempfile
 import unittest
 from pathlib import Path
@@ -15,7 +11,6 @@ from fastapi.testclient import TestClient
 from backend import genesis_whisper_server as server
 from backend import genesis_whisper_server_auth as auth
 from backend import genesis_whisper_server_local_asr_engine as engine
-from backend import genesis_whisper_server_storage as storage
 from backend.genesis_whisper_server_globals import current_settings, loaded_asr_models
 
 DEFAULT = "openai/whisper-large-v3-turbo"
@@ -63,22 +58,6 @@ class HealthRouteTests(unittest.TestCase):
         self.store.create_api_key("client")
         for headers in ({}, {"Authorization": "Bearer wrong"}, {"X-API-Key": "wrong"}):
             self.assertEqual(self.client.get("/health", headers=headers).status_code, 200)
-
-
-class TranscriptionLogTests(unittest.TestCase):
-    def test_new_file_is_private_and_an_existing_one_keeps_its_rights(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="g3-whisper-log-") as temp_dir:
-            log = Path(temp_dir) / "transcription_log.jsonl"
-            with mock.patch.object(storage, "LOGS_DIR", temp_dir), mock.patch.object(storage, "LOG_FILE", str(log)):
-                storage.log_transcription({"transcript": "eins"})
-                if os.name == "posix":
-                    self.assertEqual(stat.S_IMODE(log.stat().st_mode), 0o600)
-                    log.chmod(0o664)
-                storage.log_transcription({"transcript": "zwei"})
-                if os.name == "posix":
-                    self.assertEqual(stat.S_IMODE(log.stat().st_mode), 0o664)
-            lines = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
-        self.assertEqual(lines, [{"transcript": "eins"}, {"transcript": "zwei"}])
 
 
 if __name__ == "__main__":

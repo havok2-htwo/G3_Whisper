@@ -4,7 +4,6 @@ import importlib.util
 import os
 import sys
 import time
-import traceback
 from contextlib import nullcontext
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -21,6 +20,8 @@ except ImportError:
     DYNAMO_AVAILABLE = False
 
 from .genesis_whisper_server_cohere_v2_graphs import install_cohere_v2_graphs, uninstall_cohere_v2_graphs
+from . import g3_debug
+from .genesis_whisper_server_debug import describe_error
 from .genesis_whisper_server_globals import (
     COHERE_LANGUAGE_CODES,
     PARAKEET_ONNX_MODEL_NAME,
@@ -665,10 +666,6 @@ def load_local_asr_model(
         current_identifier = current_slot.get("model_identifier")
 
         if current_identifier == target_identifier and current_slot.get("model") is not None:
-            print(
-                f"[INFO] Lokales ASR-Modell '{model_id}' auf Geraet '{device_selection}' mit Precision '{normalized_precision}' (Cache: '{cache_path or 'Standard'}') ist bereits geladen.",
-                file=sys.stderr,
-            )
             LAST_LOCAL_ASR_LOAD_ERROR = None
             LOCAL_ASR_LOAD_ERRORS.pop(model_id, None)
             _LOAD_FAILED_AT.pop(model_id, None)
@@ -829,7 +826,7 @@ def _load_into_slot(
             )
         else:
             print(f"[FEHLER] Kritisches Problem beim Laden des Modells '{model_id}': {formatted_error}", file=sys.stderr)
-            traceback.print_exc()
+            print(g3_debug.trace(exc), file=sys.stderr)
         # A half-loaded model (weights moved, graphs failed) must not stay referenced; others are untouched.
         _unload_slot(model_id)
         return False
@@ -1011,7 +1008,7 @@ def _transcribe_cohere_v2_batch(
                 predicted_ids = graphs.generate(inputs)
                 row_language_logits = getattr(graphs, "last_language_logits", None) if predicted_ids is not None else None
             except Exception as exc:
-                print(f"[WARNUNG] Cohere 2.0 Graph-Decoding fehlgeschlagen, eager: {type(exc).__name__}: {exc}", file=sys.stderr)
+                print(f"[WARNUNG] Cohere 2.0 Graph-Decoding fehlgeschlagen, eager: {describe_error(exc)}", file=sys.stderr)
                 predicted_ids = None
         if predicted_ids is None:
             inputs = inputs.to(model_device, dtype=model_dtype)

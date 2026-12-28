@@ -9,6 +9,8 @@ import {
   AudioProcessResponse,
   ApiKeyInfo,
   BenchmarkResponse,
+  DebugHours,
+  DebugState,
   HistoryEntry,
   LoadedModelEntry,
   ManagedModel,
@@ -27,6 +29,7 @@ import {
   downloadHistoryAudio,
   downloadModel,
   getAuthSetup,
+  getDebug,
   getModels,
   getPerf,
   getQueue,
@@ -41,11 +44,13 @@ import {
   runBenchmark,
   savePreset,
   saveSettings,
+  setDebug,
   setServedModels,
   whoami,
 } from "./api";
 import { AdminHeader, AuthFrame, TabBar, gpuChipText, useHashTab } from "./AdminChrome";
 import { ApiKeysPanel } from "./ApiKeysPanel";
+import { DebugBanner, DebugPanel } from "./DebugPanel";
 import { PerfPanel, clearPerfHistory, fmt, usePerfFeed, usePerfLatest } from "./PerfPanel";
 import { ServedModelsPanel, servedModelsChip, servedStateBadge } from "./ServedModelsPanel";
 import type { ServedEntry } from "./ServedModelsPanel";
@@ -246,7 +251,7 @@ function describeDebugAudioReason(reason?: string | null) {
     return "Not retained: capture failed.";
   }
   if (reason === "disabled") {
-    return "Audio retention was disabled.";
+    return "Not kept.";
   }
   return reason ? `Not retained: ${reason.replace(/_/g, " ")}.` : "Audio was not retained.";
 }
@@ -479,6 +484,8 @@ export default function App() {
   const [stats, setStats] = useState<StatsResponse | null>(null);
   const [queue, setQueue] = useState<QueueResponse | null>(null);
   const [liveError, setLiveError] = useState("");
+  const [debug, setDebugState] = useState<DebugState | null>(null);
+  const [debugBusy, setDebugBusy] = useState(false);
   const [saveBusy, setSaveBusy] = useState(false);
   const [presets, setPresets] = useState<SettingsPreset[]>([]);
   const [presetSelected, setPresetSelected] = useState("");
@@ -544,6 +551,7 @@ export default function App() {
       setStats(null);
       setQueue(null);
       setLiveError("");
+      setDebugState(null);
       settingsBaseline.current = emptySettings;
       setSettingsForm(emptySettings);
       setSettingsLoaded(false);
@@ -710,6 +718,28 @@ export default function App() {
     });
   }
 
+  async function refreshDebug(signal?: AbortSignal) {
+    try {
+      const response = await getDebug(signal);
+      if (!signal?.aborted) setDebugState(response);
+    } catch (error) {
+      handleApiError(error, "Could not read the debug state", true);
+    }
+  }
+
+  async function handleSwitchDebug(on: boolean, hours: DebugHours) {
+    setDebugBusy(true);
+    try {
+      setDebugState(await setDebug(on, hours));
+      toast.ok(on ? "Debug recording is on." : "Debug is off. The recordings are deleted.");
+    } catch (error) {
+      if (!handleApiError(error, "Could not switch debug recording")) await refreshDebug();
+    } finally {
+      setDebugBusy(false);
+      void refreshOperationalData();
+    }
+  }
+
   async function refreshApiKeys(signal?: AbortSignal) {
     try {
       const response = await listApiKeys(signal);
@@ -734,6 +764,7 @@ export default function App() {
   }, [authState]);
 
   useVisiblePolling((signal) => refreshOperationalData(signal), OPERATIONAL_POLL_MS, isReady);
+  useVisiblePolling((signal) => refreshDebug(signal), OPERATIONAL_POLL_MS, isReady && !debugBusy);
   useVisiblePolling((signal) => refreshApiKeys(signal), API_KEYS_POLL_MS, isReady && tab === "api-keys");
   useVisiblePolling(
     async (signal) => {
@@ -1442,6 +1473,7 @@ export default function App() {
       />
 
       <main role="tabpanel" id={`panel-${tab}`} aria-labelledby={`tab-${tab}`} className="tab-panel">
+        <DebugBanner state={debug} />
         {/* ------------------------------------------------------------------------------ Dashboard */}
         {tab === "dashboard" && (
           <>
@@ -1520,7 +1552,7 @@ export default function App() {
                   <tbody>
                     {recentBatches.length === 0 && (
                       <tr>
-                        <td colSpan={8} className="empty">No batch has run yet. Send a request or run the benchmark.</td>
+                        <td colSpan={8} className="empty">{debug?.on ? "No batch has run yet." : "No batch in the last 5 minutes."} Send a request or run the benchmark.</td>
                       </tr>
                     )}
                     {recentBatches.map((entry, index) => (
@@ -1567,7 +1599,7 @@ export default function App() {
                   <tbody>
                     {recentJobs.length === 0 && (
                       <tr>
-                        <td colSpan={7} className="empty">No job has finished yet.</td>
+                        <td colSpan={7} className="empty">{debug?.on ? "No job has finished yet." : "No job has finished in the last 5 minutes."}</td>
                       </tr>
                     )}
                     {recentJobs.map((entry, index) => (
@@ -2381,7 +2413,7 @@ export default function App() {
                         label="Keep the original audio for history debugging"
                         checked={settingsForm.debug_retain_history_audio}
                         onChange={(value) => updateSetting("debug_retain_history_audio", value)}
-                        hint="Sensitive audio data: keeps the byte-identical upload only while its item stays in the visible history. Turning this off deletes every retained recording right after saving."
+                        hint="Works only while debug recording is on. Sensitive audio data: keeps the byte-identical upload while its item stays in the visible history. Turning this or debug recording off deletes every retained recording at once."
                       />
                     )}
                   </div>
@@ -2415,6 +2447,8 @@ export default function App() {
             )}
           </form>
         )}
+
+        {tab === "settings" && <DebugPanel state={debug} busy={debugBusy} onSwitch={(on, hours) => void handleSwitchDebug(on, hours)} />}
 
         {/* ------------------------------------------------------------------------------ Benchmark */}
         {tab === "benchmark" && (
@@ -2503,8 +2537,11 @@ export default function App() {
             <div className="panel-head">
               <h2 id="history-title">Latest transcriptions</h2>
               <p className="hint">
-                The last 25 requests. Transcription and embedding are wall-clock times and include waiting for the queue
-                and the shared GPU lock. Original audio is kept only while "Keep the original audio" is on (Settings).
+                {debug?.on
+                  ? "The last 25 requests, with their texts, because debug recording is on."
+                  : "Shows the last 5 minutes, at most 25 requests. Texts are kept only while debug recording is on (Settings)."}{" "}
+                Transcription and embedding are wall-clock times and include waiting for the queue and the shared GPU
+                lock. Original audio is kept only while debug recording and "Keep the original audio" are both on.
               </p>
             </div>
             <div className="table-wrap">
@@ -2531,7 +2568,7 @@ export default function App() {
                   )}
                   {stats && history.length === 0 && (
                     <tr>
-                      <td colSpan={10} className="empty">No transcription yet. Send a request or try the Playground.</td>
+                      <td colSpan={10} className="empty">{debug?.on ? "No transcription yet." : "No transcription in the last 5 minutes."} Send a request or try the Playground.</td>
                     </tr>
                   )}
                   {history.map((entry) => {
@@ -2555,7 +2592,13 @@ export default function App() {
                         <td className="num">{formatMs(entry.transcription_duration_ms)}</td>
                         <td className="num">{formatMs(entry.voice_vector_duration_ms)}</td>
                         <td className="num">{entry.segment_count ?? 1}</td>
-                        <td className="text-cell">{entry.transcript || <span className="dim">{DASH}</span>}</td>
+                        <td className="text-cell">
+                          {entry.transcript || (
+                            <span className="dim">
+                              {entry.transcript_chars ? `${formatValue(entry.transcript_chars)} characters` : DASH}
+                            </span>
+                          )}
+                        </td>
                         <td className="audio-cell">
                           {audioAvailable ? (
                             <>

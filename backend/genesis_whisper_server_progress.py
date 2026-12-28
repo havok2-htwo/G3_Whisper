@@ -32,7 +32,9 @@ from typing import Any, Callable, Dict, Iterator, Optional, Tuple
 PROGRESS_HEADER = "x-progress-id"
 PROGRESS_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{16,64}$")
 MAX_ENTRIES = 256
-FINISHED_TTL_S = 600.0
+# Nothing about a single request stays longer than 5 minutes after its end. The cleanup runs every 10 s (g3_debug),
+# so clients are promised 285 s.
+FINISHED_TTL_S = 285.0
 # Below this much audio the fixed costs dominate; such requests do not teach the per-audio-second rates.
 LEARN_MIN_AUDIO_S = 30.0
 LEARN_WEIGHT = 0.3
@@ -135,6 +137,12 @@ class ProgressRegistry:
         while len(self._entries) > self._max_entries:
             finished = next((key for key, entry in self._entries.items() if entry.finished_at is not None), None)
             del self._entries[finished if finished is not None else next(iter(self._entries))]
+
+    def prune(self) -> None:
+        """Forget what ended more than the TTL ago, also when no request comes any more."""
+
+        with self._lock:
+            self._prune(self.clock())
 
     def start(self, progress_id: Optional[str], owner: Optional[str]) -> Optional[ProgressEntry]:
         """A new entry, or None for a missing/invalid id or one still running / owned by another key."""

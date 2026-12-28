@@ -12,6 +12,7 @@ import numpy as np
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from backend import g3_debug
 from backend import g3_load
 from backend import genesis_whisper_server_admin as admin
 from backend import genesis_whisper_server_api as legacy_api
@@ -47,6 +48,10 @@ class AdminHistoryRouteTests(unittest.TestCase):
             visible_limit=25,
         )
         self.store.set_enabled(True)
+        # Audio and texts are kept only while debug is on.
+        debug_patch = mock.patch.object(g3_debug, "is_on", return_value=True)
+        debug_patch.start()
+        self.addCleanup(debug_patch.stop)
         self.store_patch = mock.patch.object(history, "_history_audio_store", self.store)
         self.store_patch.start()
 

@@ -12,6 +12,15 @@ Dieses Dokument wird bewusst knapp gehalten und bei kuenftigen Arbeiten fortgesc
 
 ## Unreleased
 
+- **Transkripte werden nur noch bei eingeschaltetem Debug gespeichert (28.12.):**
+  - **Verhaltensaenderung:** `logs/transcription_log.jsonl` entfaellt. Der erste Start mit Debug aus loescht die vorhandene Datei endgueltig; wer sie noch braucht, kopiert sie vorher.
+  - Debug aus (Vorgabe): Kein Transkript, keine Absender-IP, kein Dateiname und keine Zugriffszeile landet auf der Platte oder in der Ausgabe des Dienstes. Fehler einer Anfrage nennen Typ und Codestelle statt des Fehlertextes. Verlauf, Batch- und Job-Liste halten Eintraege noch 5 Minuten nach ihrem Ende im Speicher, der Verlauf mit Zeichenzahl (`transcript_chars`) statt Text. Die Kennzahlen zaehlen seit dem Start statt ueber die letzten 100 Eintraege.
+  - **Neu:** Debug-Schalter im Tab "Settings" und `GET`/`PUT /api/admin/debug` fuer 1, 8, 24 Stunden oder bis zum Ausschalten; er ueberdauert einen Neustart, ein Hinweis auf jedem Tab zeigt ihn an. Solange er an ist, stehen Transkripte, Absender, Pfade und volle Fehlertexte in `logs/debug.log`. Ausschalten oder Ablauf loescht sie, die Texte im Verlauf und das behaltene Audio.
+  - `debug_retain_history_audio` wirkt nur noch bei eingeschaltetem Debug.
+  - `GET /v2/progress/{progress_id}` haelt beendete Auftraege 285 s statt 600 s (`ttl_seconds`).
+  - Der Start loescht liegen gebliebene temporaere Uploads (`genesis-whisper-input-*`), die aelter als 5 Minuten sind. `GET /v1/load` merkt sich Absender nur noch als Hash mit Zufallswert je Start.
+  - Gemeinsames Modul `backend/g3_debug.py` (byteidentisch in den G3-Diensten). Tests: `tests/test_g3_debug.py`, `tests/test_g3_load_sender.py` (gemeinsam), `tests/test_debug_switch.py`, `tests/test_tls_route.py`.
+
 - **HTTPS kommt von selbst zurueck, `GET /health`, Rechte des Transkript-Logs (28.12.):**
   - Nach `port_unavailable`, `listener_stopped`, `certificate_error` und `internal_error` versucht der Server HTTPS etwa alle 30 s erneut, statt bis zum naechsten Neustart nur HTTP anzubieten. Ein neues Zertifikat oder eine neue CA entsteht dabei nie. `GET /v1/tls` zeigt den Fehler, bis HTTPS wieder laeuft, das Log nur die Wechsel.
   - Das Ende des Zertifikats wird einmal am Tag geprueft statt nur beim Start: ab 60 Tagen vorher eine Warnung am Tag, danach meldet `GET /v1/tls` `enabled: false` mit dem neuen Code `certificate_expired` (der Port bleibt offen). Modul `g3_tls.py`, `TlsPanel.tsx` und `tests/test_g3_tls.py` wie in G3_EMBED.

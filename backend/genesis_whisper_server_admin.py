@@ -6,7 +6,6 @@ import sys
 import time
 import uuid
 from contextlib import nullcontext
-from statistics import mean
 from typing import Any, Dict, List
 
 import torch
@@ -43,7 +42,6 @@ from .genesis_whisper_server_globals import (
     current_settings,
     get_effective_transcription_language,
     get_local_model_backend,
-    history_lock,
     configured_model_ids,
     is_local_model_loaded,
     loaded_asr_models,
@@ -53,7 +51,6 @@ from .genesis_whisper_server_globals import (
     SUPPORTED_LANGUAGE_OPTIONS,
     SUPPORTED_MODEL_PRECISION_OPTIONS,
     settings_lock,
-    transcription_history,
     uses_cohere_v2_backend,
     uses_parakeet_backend,
     uses_whole_audio_backend,
@@ -65,7 +62,8 @@ from .genesis_whisper_server_history import (
     end_history_retry,
     get_history_entry,
     get_history_snapshot,
-    set_history_audio_enabled,
+    get_history_summary,
+    sync_history_audio,
 )
 from .genesis_whisper_server_local_asr_engine import (
     device_supports_bf16,
@@ -913,7 +911,7 @@ def create_admin_api(app: FastAPI) -> FastAPI:
                 # The previous settings too: when this PUT changes local_model they are what the old model ran with.
                 saved_settings = _store_settings(with_model_profiles(merged_settings, previous_settings, merged_settings))
 
-            set_history_audio_enabled(saved_settings.get("debug_retain_history_audio", False) is True)
+            sync_history_audio()
 
             # Only the models whose load values changed are (re)loaded; the others keep serving.
             load_results = await _apply_served_models(request, previous_settings, saved_settings)
@@ -1177,21 +1175,9 @@ def create_admin_api(app: FastAPI) -> FastAPI:
 
     @app.get("/api/admin/stats")
     async def admin_stats(_: dict[str, str] = Depends(require_admin)):
-        with history_lock:
-            history_items = list(transcription_history)
-        recent_history = get_history_snapshot(limit=25)
-        total_requests = len(history_items)
-        total_duration_values = [entry.get("total_duration_ms", 0) for entry in history_items if entry.get("total_duration_ms") is not None]
-        transcription_values = [entry.get("transcription_duration_ms", 0) for entry in history_items if entry.get("transcription_duration_ms") is not None]
-
         return {
-            "summary": {
-                "total_requests": total_requests,
-                "failed_batches": int(_failed_batch_count()),
-                "avg_total_duration_ms": round(mean(total_duration_values), 2) if total_duration_values else None,
-                "avg_transcription_duration_ms": round(mean(transcription_values), 2) if transcription_values else None,
-            },
-            "history": recent_history,
+            "summary": {**get_history_summary(), "failed_batches": int(_failed_batch_count())},
+            "history": get_history_snapshot(limit=25),
         }
 
     @app.get("/api/admin/history/{history_id}/audio")

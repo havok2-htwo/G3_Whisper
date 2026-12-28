@@ -11,6 +11,8 @@ from typing import Any, Callable, Deque, Dict, List, Optional, Sequence
 
 import numpy as np
 
+from . import g3_debug
+from .genesis_whisper_server_debug import describe_error
 from .genesis_whisper_server_globals import (
     batch_history,
     batch_runtime_state,
@@ -45,6 +47,27 @@ IDLE_TRIM_GRACE_SECONDS = 5.0
 
 DEFAULT_LONG_JOB_MIN_CHUNKS = 5
 DEFAULT_MAX_PARALLEL_LONG_JOBS = 2
+
+
+# time.monotonic() at the end of a batch or job, only inside batch_history and job_history.
+ENDED_AT = "_ended_at"
+
+
+def _remember(history: Deque[Dict[str, Any]], entry: Dict[str, Any]) -> None:
+    with batch_state_lock:
+        history.appendleft({**entry, ENDED_AT: time.monotonic()})
+
+
+def prune_recent(max_age_s: float) -> None:
+    """Forget batches and jobs that ended more than max_age_s ago (g3_debug: only with debug off). Waiting and running
+    jobs are not in these lists, the totals stay."""
+
+    with batch_state_lock:
+        for history in (batch_history, job_history):
+            g3_debug.drop_ended(history, lambda entry: entry.get(ENDED_AT), max_age_s)
+        if not batch_history:
+            batch_runtime_state["last_batch_completed_at"] = None
+            batch_runtime_state["last_batch_duration_ms"] = None
 
 
 @dataclass
@@ -310,8 +333,8 @@ class WhisperBatchManager:
     def snapshot(self) -> Dict[str, Any]:
         with batch_state_lock:
             state = dict(batch_runtime_state)
-        state["recent_batches"] = list(batch_history)
-        state["recent_jobs"] = list(job_history)
+            for name, history in (("recent_batches", batch_history), ("recent_jobs", job_history)):
+                state[name] = [{key: value for key, value in entry.items() if key != ENDED_AT} for entry in history]
         state["jobs"] = [self._describe_job(key, "active") for key in self._active] + [
             self._describe_job(key, "waiting") for key in self._waiting
         ]
@@ -433,7 +456,7 @@ class WhisperBatchManager:
         }
         if error:
             entry["error"] = error
-        job_history.appendleft(entry)
+        _remember(job_history, entry)
 
     def _finish_job(
         self,
@@ -442,7 +465,10 @@ class WhisperBatchManager:
         results: Optional[List[BatchTranscriptionResult]] = None,
         error: Optional[BaseException] = None,
         status: str = "ok",
+        reason: Optional[str] = None,
     ) -> None:
+        """``reason``: what the job list shows instead of the text of ``error``, which may quote the request."""
+
         if job.finished:
             return
         job.finished = True
@@ -452,7 +478,7 @@ class WhisperBatchManager:
                 job.done.set_exception(error)
             else:
                 job.done.set_result(results or [])
-        self._record_job(job, status, str(error) if error is not None else None)
+        self._record_job(job, status, reason or (str(error) if error is not None else None))
         self._update_queue_state()
         self._wake.set()
 
@@ -756,9 +782,10 @@ class WhisperBatchManager:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            print(f"[BATCH-FEHLER] Whisper-Batch-Worker abgestürzt: {exc}", file=sys.stderr)
+            reason = describe_error(exc)
+            print(f"[BATCH-FEHLER] Whisper-Batch-Worker abgestürzt: {reason}", file=sys.stderr)
             with batch_state_lock:
-                batch_runtime_state["last_error"] = str(exc)
+                batch_runtime_state["last_error"] = reason
                 batch_runtime_state["worker_running"] = False
             raise
 
@@ -783,11 +810,11 @@ class WhisperBatchManager:
                 self._finish_job(job, results=[result for result in job.results if result is not None])
         self._update_queue_state()
 
-    def _fail_batch_jobs(self, batch_items: List[BatchItem], exc: BaseException) -> None:
+    def _fail_batch_jobs(self, batch_items: List[BatchItem], exc: BaseException, reason: str) -> None:
         for job in {item.job.key: item.job for item in batch_items}.values():
             if job.cancel_requested:
                 continue
-            self._finish_job(job, error=RuntimeError(str(exc)), status="error")
+            self._finish_job(job, error=RuntimeError(str(exc)), status="error", reason=reason)
 
     async def _process_batch(self, batch_items: List[BatchItem], *, fast_path: bool = False):
         """Run one reserved batch; the caller holds the GPU lock."""
@@ -840,7 +867,7 @@ class WhisperBatchManager:
                 "fast_path": fast_path,
                 "status": "ok",
             }
-            batch_history.appendleft(history_entry)
+            _remember(batch_history, history_entry)
             with batch_state_lock:
                 batch_runtime_state["last_batch_completed_at"] = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                 batch_runtime_state["last_batch_duration_ms"] = duration_ms
@@ -849,10 +876,12 @@ class WhisperBatchManager:
             # Realtime factor of the performance graph: audio seconds finished, sliding 30 s window.
             asr_audio_rate.add(total_audio_seconds)
         except Exception as exc:
-            print(f"[BATCH-FEHLER] Batch {batch_id} fehlgeschlagen: {exc}", file=sys.stderr)
-            self._fail_batch_jobs(batch_items, exc)
+            reason = describe_error(exc)
+            print(f"[BATCH-FEHLER] Batch {batch_id} fehlgeschlagen: {reason}", file=sys.stderr)
+            self._fail_batch_jobs(batch_items, exc, reason)
             request_ids = sorted({item.request_id for item in batch_items})
-            batch_history.appendleft(
+            _remember(
+                batch_history,
                 {
                     "batch_id": batch_id,
                     "timestamp": batch_started_at_wall,
@@ -863,11 +892,11 @@ class WhisperBatchManager:
                     "unique_request_count": len(request_ids),
                     "fast_path": fast_path,
                     "status": "error",
-                    "error": str(exc),
-                }
+                    "error": reason,
+                },
             )
             with batch_state_lock:
-                batch_runtime_state["last_error"] = str(exc)
+                batch_runtime_state["last_error"] = reason
                 batch_runtime_state["total_batches_failed"] = int(batch_runtime_state.get("total_batches_failed", 0)) + 1
         finally:
             self._update_queue_state()

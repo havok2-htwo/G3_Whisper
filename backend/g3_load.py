@@ -8,7 +8,7 @@ What it measures, per process:
 - requests_per_s[w]: work requests started per second;
 - clients.self / clients.others: processing time per sender in the window / w (capped at 1.0). The sender is the
   X-G3-Client header, else a SHA-256 of the API key (the key itself is never kept), else the client IP; "self" is
-  the sender of the /v1/load request;
+  the sender of the /v1/load request. The tracker keeps a hash of it with a random value per process start only;
 - gpus: NVML utilisation of the cards this service uses (card list from g3_gpu.gpu_snapshot), sampled at 1 Hz by
   one background thread. Without NVML the list is empty and everything else works;
 - history (?history=1): 15 minutes in 90 buckets of 10 s, oldest first, missing buckets as zeros.
@@ -39,6 +39,7 @@ import hashlib
 import inspect
 import math
 import re
+import secrets
 import threading
 import time
 from contextlib import contextmanager
@@ -234,6 +235,21 @@ class NvmlGpuSource:
 # ---------------------------------------------------------------- tracker
 
 
+_SALT = secrets.token_bytes(16)  # new at every start of the process, never written anywhere
+
+
+class _Sender(str):
+    """A sender as the tracker keeps it: no way back to the header, the key or the IP address."""
+
+    __slots__ = ()
+
+
+def _sender(client: Optional[str]) -> Optional[str]:
+    if client is None or isinstance(client, _Sender):
+        return client
+    return _Sender(hashlib.blake2b(client.encode("utf-8", "replace"), key=_SALT, digest_size=12).hexdigest())
+
+
 class _Second:
     __slots__ = ("busy", "requests", "compute", "starts", "gpu")
 
@@ -350,6 +366,8 @@ class LoadTracker:
     # -- events --
 
     def begin(self, client: str) -> str:
+        """A request starts. Returns the sender as the tracker keeps it; end() takes that or `client` again."""
+        client = _sender(client)
         now = self._clock()
         with self._lock:
             self._advance(now)
@@ -361,6 +379,7 @@ class LoadTracker:
         return client
 
     def end(self, client: str) -> None:
+        client = _sender(client)
         now = self._clock()
         with self._lock:
             self._advance(now)
@@ -438,6 +457,7 @@ class LoadTracker:
 
     def snapshot(self, requester: Optional[str] = None, *, history: bool = False) -> dict[str, Any]:
         """Body of GET /v1/load. From memory only (no NVML)."""
+        requester = _sender(requester)
         now = self._clock()
         queued = 0
         if self.queue_probe is not None:

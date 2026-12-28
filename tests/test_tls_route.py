@@ -1,10 +1,11 @@
 """The optional HTTPS port on the real G3_WHISPER app: both ports from one start of the app, the same API keys, uploads
-(v1 and v2) answered alike, admin login, and the start command. The ASR model is a stand-in: no GPU, no download."""
+(v1 and v2) answered alike, admin login, the debug switch, and the start command. The ASR model is a stand-in: no GPU, no download."""
 from __future__ import annotations
 
 import contextlib
 import hashlib
 import io
+import json
 import os
 import runpy
 import socket
@@ -23,13 +24,13 @@ import numpy as np
 import soundfile as sf
 from fastapi.testclient import TestClient
 
+from backend import g3_debug
 from backend import g3_tls
 from backend import genesis_whisper_server as server
-from backend import genesis_whisper_server_api as api
+from backend import genesis_whisper_server_audio as audio_module
 from backend import genesis_whisper_server_auth as auth
 from backend import genesis_whisper_server_history as history
 from backend import genesis_whisper_server_storage as storage
-from backend import genesis_whisper_server_v2 as v2
 from backend.genesis_whisper_server_globals import (
     current_settings,
     history_lock,
@@ -77,6 +78,7 @@ class TlsRouteTests(unittest.TestCase):
         run.assert_called_once()
         self.assertEqual(run.call_args.kwargs, {
             "service": "whisper", "host": "0.0.0.0", "port": 7861, "tls_dir": server.PROJECT_ROOT / "logs" / "tls",
+            "access_log": False,
         })
         settings = g3_tls.read_settings("whisper", "0.0.0.0", 7861, server.PROJECT_ROOT / "logs" / "tls", env={})
         self.assertEqual(settings.port, 17861)
@@ -117,6 +119,19 @@ class BothPortsTests(unittest.TestCase):
             cls.batches.append(len(audio_batch))
             return [f"samples {len(audio)} " + hashlib.sha256(audio.tobytes()).hexdigest() for audio in audio_batch]
 
+        # The old transcript log and the debug files of this test never lie in the folder of the service.
+        cls.root = root
+        (root / "transcription_log.jsonl").write_text("old transcripts", encoding="utf-8")
+        server.configure_debug(root, root / "transcription_log.jsonl")
+        cls.addClassCleanup(server.configure_debug)
+        # An upload copy a killed process left behind an hour ago.
+        handle, orphan = tempfile.mkstemp(prefix=audio_module.INPUT_PREFIX, suffix=".wav")
+        os.close(handle)
+        os.utime(orphan, (time.time() - 3600,) * 2)
+        cls.orphan = Path(orphan)
+        cls.addClassCleanup(cls.orphan.unlink, missing_ok=True)
+        cls.log = io.StringIO()  # stdout and stderr of the service, uvicorn included
+
         tls_port = _free_port()
         patches = [
             _clean_environment(),
@@ -128,8 +143,8 @@ class BothPortsTests(unittest.TestCase):
                 transcription_history, history_lock, root / "debug-audio", visible_limit=25)),
             mock.patch.object(server, "load_settings_or_first_start_preset", lambda: (settings, False)),
             mock.patch.object(server, "process_local_asr_batch", transcribe),
-            mock.patch.object(api, "log_transcription"),
-            mock.patch.object(v2, "log_transcription"),
+            mock.patch("sys.stderr", cls.log),
+            mock.patch("sys.stdout", cls.log),
             *(mock.patch.object(server, name, lambda name=name: cls.starts.append(name)) for name in WARMUPS),
         ]
         for patch in patches:
@@ -138,7 +153,7 @@ class BothPortsTests(unittest.TestCase):
         cls.tls_dir = root / "logs" / "tls"
         cls.http_port = _free_port()
         cls.server = g3_tls.build_server(
-            server.app, service="whisper", host="127.0.0.1", port=cls.http_port, tls_dir=cls.tls_dir
+            server.app, service="whisper", host="127.0.0.1", port=cls.http_port, tls_dir=cls.tls_dir, access_log=False
         )
         cls.thread = threading.Thread(target=cls.server.run, daemon=True)
         cls.thread.start()
@@ -268,6 +283,59 @@ class BothPortsTests(unittest.TestCase):
                 self.assertEqual(client.get("/api/admin/auth/whoami").status_code, 200)
                 refused = client.post("/api/admin/auth/logout", headers={"Origin": "https://127.0.0.1:1"})
                 self.assertEqual(refused.status_code, 403)
+
+    @contextlib.contextmanager
+    def _admin(self):
+        with self._client(self.urls[0]) as client:
+            login = client.post("/api/admin/auth/login", json={"username": "admin", "password": "a-long-test-password"})
+            self.assertEqual(login.status_code, 200, login.text)
+            yield client
+
+    def _transcribe_on_both(self) -> list[str]:
+        upload = {"file": ("canary-name.wav", _wav(1), "audio/wav")}
+        v1, v2 = (lambda client: client.post("/transcribe/", files=upload),
+                  lambda client: client.post("/v2/audio/process", files=upload, data={"request": V2_REQUEST}))
+        texts = [answer.json()["transcription"] for answer in self._on_both(v1)]
+        texts += [answer.json()["result"]["transcript"]["text"] for answer in self._on_both(v2)]
+        self.assertTrue(all(text.startswith("samples ") for text in texts), texts)
+        return texts
+
+    def test_debug_off_leaves_no_trace_of_a_request_on_disk_or_in_the_log(self) -> None:
+        self.assertFalse((self.root / "transcription_log.jsonl").exists())  # deleted by the start
+        self.assertFalse(self.orphan.exists())  # as well
+        self._transcribe_on_both()
+        with self._admin() as client:
+            self.assertEqual(client.get("/api/admin/debug").json()["on"], False)
+            stats = client.get("/api/admin/stats")
+        self.assertGreaterEqual(stats.json()["summary"]["total_requests"], 4)
+        self.assertEqual({entry["transcript_chars"] for entry in stats.json()["history"][:4]}, {78})
+        written = "".join(path.read_text(encoding="utf-8", errors="replace")
+                          for path in self.root.rglob("*") if path.is_file())
+        self.assertFalse((self.root / "debug.log").exists())
+        for text in (stats.text, written, self.log.getvalue()):
+            self.assertNotIn("samples ", text)
+            self.assertNotIn("canary-name", text)
+        self.assertNotIn("/transcribe/", self.log.getvalue())
+
+    def test_debug_on_records_both_ports_and_off_deletes_it(self) -> None:
+        log = self.root / "debug.log"
+        with self._client(self.urls[0]) as nobody:
+            self.assertEqual(nobody.put("/api/admin/debug", json={"on": True}).status_code, 401)
+        with self._admin() as client:
+            self.assertEqual(client.put("/api/admin/debug", json={"on": True, "hours": None}).json()["until"], None)
+            self.addCleanup(g3_debug._configured().switch, False)
+            texts = self._transcribe_on_both()
+            time.sleep(0.1)  # uvicorn writes the access line after the answer
+            self.assertEqual({entry["transcript"] for entry in client.get("/api/admin/stats").json()["history"][:4]},
+                             set(texts))
+            records = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual([record["transcript"] for record in records if record["kind"] == "transcript"], texts)
+            paths = [record["path"] for record in records if record["kind"] == "access"]
+            self.assertEqual((paths.count("/transcribe/"), paths.count("/v2/audio/process")), (2, 2))
+            self.assertNotIn("samples ", self.log.getvalue())
+            self.assertEqual(client.put("/api/admin/debug", json={"on": False}).json()["on"], False)
+            self.assertFalse(log.exists())
+            self.assertNotIn("samples ", client.get("/api/admin/stats").text)
 
     def test_an_unknown_ca_is_refused(self) -> None:
         with self.assertRaises(httpx.ConnectError):

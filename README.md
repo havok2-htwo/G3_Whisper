@@ -827,18 +827,40 @@ Important files:
     read only while no settings file exists
 - `logs/genesis_whisper_secrets.json`
   - admin users, browser sessions, and client API key metadata
-- `logs/transcription_log.jsonl`
-  - JSONL log of transcription requests, one line per request: **the full transcript in plain text**, the sender's IP,
-    the time, model and timings, for every client. It is kept without a time limit, is never shortened or rotated, and
-    there is no setting to switch it off; HTTPS protects the way to the server, not this file. Whoever needs the texts
-    gone deletes the file (the next request starts a new one)
-  - a new file is readable by the service account only (0600 on Linux); the rights of an existing file are not
-    changed: `chmod 600 logs/transcription_log.jsonl`
+- `logs/debug.json`, `logs/debug.log`
+  - state of the debug switch, and what it records; both exist only while debug recording is on (see "Privacy and Debug
+    Recording")
 - `logs/tls/`
   - CA, certificate and private key of the optional HTTPS port, created when it is first switched on; never replaced on its own
 - `logs/debug-audio/`
-  - temporary, byte-identical original uploads retained only while the opt-in history-audio debug setting is enabled
-  - purged when the setting is disabled and on every server start and shutdown; audio never enters the JSONL log
+  - temporary, byte-identical original uploads, retained only while debug recording and `debug_retain_history_audio` are
+    both on
+  - purged when one of them is switched off or runs out and on every server start and shutdown
+
+### Privacy and Debug Recording
+
+Transcripts are written to disk only while debug recording is on. It is off by default.
+
+Debug off:
+
+- No transcript, sender IP, file name or access line is written to disk or to the console. Start, model loading and
+  errors are still logged; an error of a request shows its type and code location, not its text, because the text can
+  quote the input.
+- The admin history, the recent batches and the recent jobs live in memory for 5 minutes after their end. The history
+  shows the number of characters instead of the text. Counters and averages (since the server start) stay.
+- The progress of a finished request (`GET /v2/progress/{progress_id}`) goes after 285 s.
+
+Debug on (Settings tab, "Debug recording", or `PUT /api/admin/debug`), for 1 hour (default), 8 hours, 24 hours or until
+it is switched off:
+
+- `logs/debug.log` (readable by the service account only) records transcripts, sender, request paths, durations, detected
+  languages and full error texts; the history keeps the texts. A banner on every tab shows that it is on.
+- The choice survives a restart. A missing, unreadable or expired `logs/debug.json` means off.
+- Switching it off, or the end of the time, deletes `debug.log`, the texts in the history and the retained audio.
+
+The first start of this version with debug off deletes `logs/transcription_log.jsonl`, the transcript log of older
+versions, for good. Copy it before the update if you still need it. Files where the operating system collects the output
+of the service (for example `service.log` of a systemd unit) are not touched; empty them once by hand.
 
 ## Default Settings
 
@@ -913,6 +935,8 @@ Active admin routes:
 - `GET /api/admin/history/{history_id}/audio`
 - `POST /api/admin/history/{history_id}/retry`
 - `GET /api/admin/queue`
+- `GET /api/admin/debug`
+- `PUT /api/admin/debug`
 - `POST /api/admin/benchmark`
 
 Admin settings updates are partial merges: omitted fields retain their saved values, so
@@ -1054,7 +1078,8 @@ Why these values (apart from the precision they were chosen with the former defa
 - There is no `8+24 VRAM` tier: Cohere 2.0 next to ReDimNet and MMS_FA on an 8 GB card is not measured.
 
 `debug_retain_history_audio` is a diagnostics-only, default-off setting for investigating
-sporadic latency and transcription differences. When enabled, successful requests through
+sporadic latency and transcription differences. It works only while debug recording is on (see
+"Privacy and Debug Recording"). Then successful requests through
 `/transcribe/`, `/v1/audio/transcriptions`, and every v2 mode retain the original upload for
 as long as their row remains among the 25 entries shown in the admin history. Failed requests
 and admin benchmarks are not retained. Each source file is limited to 256 MiB and the shared
@@ -1066,7 +1091,7 @@ legacy voice identification maps to `transcript_embedding`, while legacy/v1 tran
 v2 `transcript` map to `transcript`. v2 `transcript_embedding` remains unchanged. Pure
 `embedding` and `diarization` entries can be downloaded for manual testing but cannot be
 retried directly because speaker profiles and diarization request metadata are intentionally not
-retained. Disabling the setting immediately blocks new access and safely removes all retained
+retained. Disabling the setting or debug recording immediately blocks new access and safely removes all retained
 audio after active downloads or retries finish.
 
 ## API Endpoints
@@ -1243,7 +1268,7 @@ prints one hash per file.
   Loaded/Default, per-model overrides, apply bar) and the header helpers `servedStateBadge` / `servedModelsChip`;
   each repo maps its API into the component's types with a small adapter in repo code
 - `frontend/src/TlsPanel.tsx`: panel "HTTPS access" on the API keys tab
-- backend `g3_gpu.py`, `g3_load.py`, `g3_tls.py`
+- backend `g3_debug.py`, `g3_gpu.py`, `g3_load.py`, `g3_tls.py`
 
 ## Known Quirks and Specifics
 
