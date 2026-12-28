@@ -10,8 +10,8 @@ imported, and GET /v1/tls answers {"schema": 1, "enabled": false}. On means:
   the app has started and has finished its requests before the app shuts down;
 - a problem with HTTPS (port in use, unreadable certificate, missing package) never stops the HTTP service. It is
   written to stderr and GET /v1/tls answers enabled=false with a short `error` code. After port_unavailable,
-  listener_stopped and certificate_error HTTPS is tried again every 30 s, with the certificate that is there: only the
-  first attempt after the start may create one. The log tells changes only, not every attempt;
+  listener_stopped, certificate_error and internal_error HTTPS is tried again every 30 s, with the certificate that is
+  there: only the first attempt after the start may create one. The log tells changes only, not every attempt;
 - first start (directory missing or empty): a CA of its own (EC P-256) signs one server certificate, valid for 5 years.
   The CA key exists in memory only and is never written. The files (server.key, server.pem, ca.pem) are reused on every
   later start and never replaced or renewed, also not when some are missing or damaged: clients remember the CA. Delete
@@ -80,7 +80,7 @@ BACKDATE = dt.timedelta(days=1)  # generated certificates are valid from a day e
 EXPIRY_WARNING_DAYS = 60
 EXPIRY_CHECK_S = 24 * 3600.0
 RETRY_S = 30.0
-RETRY_CODES = frozenset({"port_unavailable", "listener_stopped", "certificate_error"})  # faults that can pass
+RETRY_CODES = frozenset({"port_unavailable", "listener_stopped", "certificate_error", "internal_error"})  # can pass
 KEY_NAME, CERT_NAME, CA_NAME = "server.key", "server.pem", "ca.pem"
 STAGING_NAME = ".new"
 MAX_CA_PEM, MAX_NAMES = 16 * 1024, 32 * 1024  # characters; clients accept a GET /v1/tls answer of up to 64 KiB
@@ -101,7 +101,8 @@ class TlsError(Exception):
 
 
 def _log(message: str) -> None:
-    print(f"[G3_TLS] {message}", file=sys.stderr, flush=True)
+    with contextlib.suppress(OSError, ValueError):  # a full disk or closed stderr must not end HTTPS or its retries
+        print(f"[G3_TLS] {message}", file=sys.stderr, flush=True)
 
 
 _warned: set[str] = set()
@@ -208,7 +209,10 @@ def read_settings(
         return (env.get(f"G3_TLS_{name}") or "").strip()
 
     def path(name: str) -> Optional[Path]:
-        return Path(value(name)).expanduser() if value(name) else None
+        try:
+            return Path(value(name)).expanduser() if value(name) else None
+        except RuntimeError as exc:  # ~ of an unknown user
+            raise TlsError("config_error", f"G3_TLS_{name}={value(name)!r}: {exc}") from None
 
     raw_port = value("PORT")
     try:

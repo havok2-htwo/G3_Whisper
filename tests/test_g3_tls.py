@@ -17,6 +17,7 @@ import subprocess
 import sys
 import threading
 import time
+import types
 from pathlib import Path
 
 import httpx
@@ -726,6 +727,78 @@ def test_failed_first_creation_is_not_repeated_while_running(start, attempts, mo
     until(lambda: attempts["prepare"] >= 4)
     assert service.info()["error"] == "certificate_error"
     assert attempts["_issue"] == 1 and not list((tmp_path / "tls").iterdir())
+
+
+def fail_threads(monkeypatch, times: int) -> list:
+    """The next `times` attempts find no free thread, as on a machine under memory pressure."""
+    failed = []
+
+    def thread(*args, **kwargs):
+        if len(failed) < times:
+            failed.append(1)
+            raise RuntimeError("can't start new thread")
+        return threading.Thread(*args, **kwargs)
+
+    monkeypatch.setattr(g3_tls, "threading", types.SimpleNamespace(Thread=thread))
+    return failed
+
+
+def test_unexpected_error_after_the_listener_ended(start, attempts, monkeypatch, tmp_path, capfd):
+    servers = []
+    real = g3_tls._uvicorn_server
+    monkeypatch.setattr(g3_tls, "_uvicorn_server", lambda config: servers.append(real(config)) or servers[-1])
+    service = start()
+    before = service.info()
+    for path in (tmp_path / "tls").iterdir():
+        path.unlink()
+    failed = fail_threads(monkeypatch, 3)
+    monkeypatch.setattr(g3_tls, "RETRY_S", 0.5)
+    servers[0].should_exit = True
+    until(lambda: service.info() == {"schema": 1, "enabled": False, "error": "internal_error"})
+    assert httpx.get(service.http + "/hello", trust_env=False).status_code == 200
+    until(lambda: service.info()["enabled"])
+    assert service.info() == before and len(failed) == 3
+    with service.client() as client:
+        assert client.get("/hello").status_code == 200
+    assert (attempts["prepare"], attempts["_issue"]) == (1, 1) and not list((tmp_path / "tls").iterdir())
+    log = capfd.readouterr().err
+    assert log.count("HTTPS is NOT available (internal_error)") == 1  # and not once per attempt
+
+
+@pytest.mark.parametrize("existing", [True, False])
+def test_unexpected_error_at_the_start(start, attempts, monkeypatch, tmp_path, existing):
+    made = g3_tls.prepare(g3_tls.Settings("embed", "0.0.0.0", 18777, tmp_path / "tls")) if existing else None
+    issued = attempts["_issue"]
+    fail_threads(monkeypatch, 1)
+    service = start()
+    if existing:
+        until(lambda: service.info()["enabled"])
+        assert service.info()["ca_sha256"] == made.ca_sha256
+    else:  # only the first attempt may create a certificate
+        until(lambda: attempts["prepare"] >= 3)
+        assert service.info()["error"] == "certificate_error" and not (tmp_path / "tls").exists()
+    assert attempts["_issue"] == issued
+
+
+def test_a_log_that_cannot_be_written_does_not_end_the_retries(start, attempts, monkeypatch):
+    def full(*args, **kwargs):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(g3_tls, "print", full, raising=False)
+    with socket.create_server(("127.0.0.1", 0)) as taken:
+        service = start(tls_port=taken.getsockname()[1])
+        assert service.info()["error"] == "port_unavailable"
+    until(lambda: service.info()["enabled"])
+
+
+def test_home_of_an_unknown_user_is_a_wrong_setting(monkeypatch):
+    def unknown(self):
+        raise RuntimeError("Could not determine home directory.")
+
+    monkeypatch.setattr(Path, "expanduser", unknown)
+    with pytest.raises(g3_tls.TlsError) as caught:
+        g3_tls.read_settings("embed", "0.0.0.0", 8777, "tls", {"G3_TLS_DIR": "~nobody/tls"})
+    assert caught.value.code == "config_error"
 
 
 @pytest.mark.parametrize("env", [{"PORT": "abc"}, {"NAMES": "bad name"}])

@@ -33,7 +33,7 @@ const ERROR_TEXT: Record<string, string> = {
   not_ready: "The certificate is still being prepared. HTTPS opens by itself when that is done; if it does not, check that the certificate directory is reachable.",
   listener_stopped: "The HTTPS server stopped while the service is running. It is started again by itself within about 30 seconds; if this stays, look into the service log.",
   no_lifespan: "HTTPS could not be tied to the start of the service. This is a fault of the program, not of your settings.",
-  internal_error: "HTTPS failed for an unexpected reason.",
+  internal_error: "HTTPS failed for an unexpected reason. It is tried again by itself about every 30 seconds; if this stays, look into the service log.",
 };
 
 function parseTls(body: unknown): TlsInfo {

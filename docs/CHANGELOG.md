@@ -13,7 +13,7 @@ Dieses Dokument wird bewusst knapp gehalten und bei kuenftigen Arbeiten fortgesc
 ## Unreleased
 
 - **HTTPS kommt von selbst zurueck, `GET /health`, Rechte des Transkript-Logs (28.12.):**
-  - Nach `port_unavailable`, `listener_stopped` und `certificate_error` versucht der Server HTTPS etwa alle 30 s erneut, statt bis zum naechsten Neustart nur HTTP anzubieten. Ein neues Zertifikat oder eine neue CA entsteht dabei nie. `GET /v1/tls` zeigt den Fehler, bis HTTPS wieder laeuft, das Log nur die Wechsel.
+  - Nach `port_unavailable`, `listener_stopped`, `certificate_error` und `internal_error` versucht der Server HTTPS etwa alle 30 s erneut, statt bis zum naechsten Neustart nur HTTP anzubieten. Ein neues Zertifikat oder eine neue CA entsteht dabei nie. `GET /v1/tls` zeigt den Fehler, bis HTTPS wieder laeuft, das Log nur die Wechsel.
   - Das Ende des Zertifikats wird einmal am Tag geprueft statt nur beim Start: ab 60 Tagen vorher eine Warnung am Tag, danach meldet `GET /v1/tls` `enabled: false` mit dem neuen Code `certificate_expired` (der Port bleibt offen). Modul `g3_tls.py`, `TlsPanel.tsx` und `tests/test_g3_tls.py` wie in G3_EMBED.
   - **Neu:** `GET /health` antwortet mit JSON (Standardmodell, bereitgestellte und geladene Modelle, Zustand je Modell), ohne Schluessel und ohne Pfade oder Fehlertexte. Bisher kam dort die HTML-Startseite. Der Status bleibt immer `200`, auch wenn ein Modell nicht geladen ist (die Zielpruefung von Genesis3 wertet nur den Status).
   - `logs/transcription_log.jsonl` wird mit Rechten 600 neu angelegt; eine vorhandene Datei behaelt ihre Rechte. Inhalt und Aufbewahrung sind unveraendert. Die README sagt jetzt klar, dass dort jedes Transkript im Volltext mit Absender-IP und ohne Frist steht.
