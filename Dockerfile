@@ -82,7 +82,8 @@ RUN useradd --create-home --uid 1000 app \
     && chown -R app:app /app
 USER app
 
-EXPOSE 7861
+# 17861: optional HTTPS port (G3_TLS_ENABLED=1, off by default)
+EXPOSE 7861 17861
 VOLUME ["/app/models", "/app/logs"]
 
 # First boot downloads the warmup model, so give startup a long grace period.

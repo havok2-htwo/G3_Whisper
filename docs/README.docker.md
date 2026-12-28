@@ -78,6 +78,26 @@ Saved admin settings live in the `*_logs` / `*_data` volumes and survive the reb
 > Cohere Transcribe 2.0 is not gated: the first boot downloads it without a Hugging Face
 > token.
 
+## HTTPS (optional)
+
+Off by default; HTTP on 7861 and 8091 stays as it is. The compose file hands the same `.env` to both services, so
+one setting switches HTTPS on in both:
+
+1. In `.env`: `G3_TLS_ENABLED=1` and `G3_TLS_NAMES=<IP or name of the Docker host>`. Set the names **before** the first
+   start with HTTPS: a container does not know the address of its host, and later changes do not replace the certificate.
+2. In `docker-compose.yml` remove the `#` in front of `"17861:17861"` (Whisper) and `"18091:18091"` (OmniVoice). Keep the
+   same number inside and outside, `GET /v1/tls` reports the inner one. If only one port is published, the other
+   service still reports HTTPS as on, but nobody can reach it: publish both.
+3. `docker compose up -d --build` (OmniVoice needs a checkout that knows `GET /v1/tls`).
+
+Each service makes a CA of its own, so clients see two fingerprints. The certificates live in the volumes
+`whisper_logs` (`/app/logs/tls`) and `omnivoice_data` (`/app/data/tls`) and survive a new container; `down -v` deletes
+them, and clients then have to trust new ones.
+
+Do not put `G3_TLS_PORT`, `G3_TLS_DIR` or `G3_TLS_CERT_FILE` / `_KEY_FILE` / `_CA_FILE` into the shared `.env`: they
+would apply to both services. Set them per service under `environment:`. To leave HTTPS off in one service, set
+`G3_TLS_ENABLED: "0"` there. More: README, "HTTPS Access".
+
 ## Diarization checkpoint
 
 The diarization reads the pyannote **segmentation-3.0** checkpoint (about 6 MB) from the
@@ -115,9 +135,9 @@ audio. Old model files are not deleted automatically from an existing volume.
 | Volume             | Mount         | Contents                                 |
 |--------------------|---------------|------------------------------------------|
 | `whisper_models`   | `/app/models` | ASR and verified ReDimNet2 model cache   |
-| `whisper_logs`     | `/app/logs`   | Settings JSON + transcription log        |
+| `whisper_logs`     | `/app/logs`   | Settings JSON, transcription log, HTTPS certificate |
 | `omnivoice_models` | `/app/models` | OmniVoice HF model cache                  |
-| `omnivoice_data`   | `/app/data`   | Runtime settings, voice profiles, secrets|
+| `omnivoice_data`   | `/app/data`   | Runtime settings, voice profiles, secrets, HTTPS certificate |
 
 The volumes `dia_models`, `dia_logs` and `gpu_coordination` of the former DIA service are no
 longer used; after the update `docker volume rm g3-voice_dia_models g3-voice_dia_logs

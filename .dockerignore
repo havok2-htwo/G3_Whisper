@@ -23,6 +23,9 @@ models/
 # --- Runtime state (mounted as a volume) ---
 logs/
 .tmp/
+# certificates and private keys never belong into an image
+*.key
+*.pem
 
 # --- Big test media (the small warmup .wav files ARE copied in) ---
 testaudio/*.mp4

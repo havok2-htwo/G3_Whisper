@@ -18,6 +18,7 @@ Relevant route implementations:
 Default local server URL:
 
 - `http://127.0.0.1:7861`
+- `https://<host>:17861` when the optional HTTPS port is on (same routes and API keys, see [`GET /v1/tls`](#get-v1tls))
 
 OpenAPI / interactive docs:
 
@@ -29,7 +30,7 @@ OpenAPI / interactive docs:
 Open/public routes:
 
 - no API key is required while no client API keys exist
-- once at least one client API key exists, clients of `/transcribe/`, `/v1/audio/transcriptions`, `/v1/models` and `/v2/audio/process` must send `Authorization: Bearer <key>` or `X-API-Key: <key>`; `/v2/capabilities` stays public
+- once at least one client API key exists, clients of `/transcribe/`, `/v1/audio/transcriptions`, `/v1/models` and `/v2/audio/process` must send `Authorization: Bearer <key>` or `X-API-Key: <key>`; `/v2/capabilities` and `/v1/tls` stay public
 - the logged-in admin session is accepted instead of a key (the admin Playground); an explicitly sent wrong key is still a 401
 
 Protected admin routes:
@@ -1053,6 +1054,33 @@ call in the request). `?history=1` adds `history`.
 - `gpus`: the cards this service uses, NVML utilisation of the whole card (all processes) sampled once per second;
   empty without NVML.
 - `history`: 15 minutes in 90 buckets of 10 s, oldest first, empty buckets as zeros; `others_busy` excludes the caller.
+
+### `GET /v1/tls`
+
+HTTPS access of this service (shared G3 module, schema 1). Needs no API key, holds public data only,
+`Cache-Control: no-store`. On both ports the same answer:
+
+```json
+{"schema": 1, "enabled": true, "port": 17861, "cert_sha256": "<64 lower-case hex digits>",
+ "ca_sha256": "<64 lower-case hex digits>", "not_after": "2031-12-28T00:00:00Z",
+ "names": ["192.0.2.10", "whisper.example", "localhost", "127.0.0.1", "::1"], "ca_pem": "-----BEGIN CERTIFICATE-----\n...",
+ "created": "2026-12-28T00:00:00Z"}
+```
+
+- `port`: HTTPS port on the same host, with the same routes and API keys. `cert_sha256`: SHA-256 of the server
+  certificate (DER). `ca_pem`: the CA to trust for this service only, exactly one certificate of at most 16 KiB.
+  `ca_sha256`: SHA-256 of that CA (DER); this is what a client remembers per address. Compute it from `ca_pem` yourself.
+  `names`: IPs and host names in the certificate, without prefix. `not_after`: ISO 8601 in UTC.
+- `created` (ISO 8601 in UTC, information only): when this service made the certificate and its CA. Missing with an own
+  certificate (`G3_TLS_CERT_FILE`).
+- Switched off: `{"schema": 1, "enabled": false}`. Switched on but not running: the same plus `error`, one of
+  `config_error`, `certificate_error`, `cryptography_missing`, `port_unavailable`, `not_ready` (still being prepared,
+  ask again), `listener_stopped`, `no_lifespan`, `internal_error`; the reason is in the server log.
+- Servers before this version answer 404: treat it like switched off.
+- No silent fallback: a client that has used HTTPS with this address once must not send keys or content over HTTP by
+  itself when the answer says `enabled: false`, carries `error`, is 404 or missing. The answer over HTTP can be forged,
+  and a fault would otherwise go unnoticed. Report it and let the user decide. The same goes for another `ca_sha256`.
+- Ask only a service you address directly. Behind a gateway the port is not the gateway's.
 
 ### `POST /v1/audio/transcriptions`
 

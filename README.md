@@ -145,6 +145,8 @@ Core backend files:
   - JSONL logging
 - [backend/genesis_whisper_server_globals.py](x:/dev/G3_WHISPER/backend/genesis_whisper_server_globals.py)
   - central constants, model lists, runtime state
+- [backend/g3_tls.py](x:/dev/G3_WHISPER/backend/g3_tls.py)
+  - optional HTTPS port, its certificate and `GET /v1/tls` (shared G3 module)
 
 ### Frontend
 
@@ -765,6 +767,32 @@ Principle:
 - the public transcription endpoints stay open while no client API keys exist; once at least one key exists, clients must send `Authorization: Bearer <key>` or `X-API-Key: <key>` on `/transcribe/`, `/v1/audio/transcriptions`, `/v1/models` and `/v2/audio/process` (`/v2/capabilities` stays public)
 - users, sessions, and client API keys are stored hashed/serialized in [`logs/genesis_whisper_secrets.json`](x:/dev/G3_WHISPER/logs/genesis_whisper_secrets.json)
 
+## HTTPS Access (optional)
+
+Off by default. With `G3_TLS_ENABLED=1` the server also listens on `https://<host>:17861` with the same API, uploads and API keys (TLS 1.2 or newer, HTTP/1.1). The HTTP port `7861` stays as it is.
+
+| Variable | Meaning |
+| --- | --- |
+| `G3_TLS_ENABLED` | `1` switches the HTTPS port on |
+| `G3_TLS_PORT` | HTTPS port (default `17861`, HTTP port + 10000) |
+| `G3_TLS_HOST` | listen address (default as for HTTP, `0.0.0.0`) |
+| `G3_TLS_NAMES` | IPs and host names clients use, comma-separated, for a new certificate, e.g. `192.0.2.10,whisper.example`. Default: this machine's host name and primary IP. Set it when the machine has several networks and always in Docker. Anything that is neither an IP nor a host name is an error |
+| `G3_TLS_DIR` | directory of the generated files (default `logs/tls`), writable for the service; in Docker on a volume, else the log warns |
+| `G3_TLS_CERT_FILE`, `G3_TLS_KEY_FILE`, `G3_TLS_CA_FILE` | own certificate (with chain), its unencrypted key, and the CA clients should trust (PEM). Nothing is generated then. The CA file is required and holds exactly one root CA (at most 16 KiB) that issued the certificate, directly or through the chain; otherwise HTTPS does not start |
+
+Set them in `.env` in the project root (the server reads it at the start) or as environment variables of the server process; a variable that is already set wins over `.env`. A change needs a restart. `docker-compose.yml` hands the same `.env` to Whisper and OmniVoice, see [docs/README.docker.md](x:/dev/G3_WHISPER/docs/README.docker.md).
+
+- The first start creates a CA of its own and a server certificate for 5 years (`server.key`, `server.pem`, `ca.pem`). The CA's key is never written, so nobody can issue further certificates with it. Back up `logs/tls` like a password.
+- Later starts use the same files. They are never replaced or renewed on their own, also not when a file is missing or damaged (HTTPS stays off then), because clients remember the CA; from 60 days before the end the log warns. For a new certificate (other names, new term) stop the server, delete the directory, start again, and make the clients trust the new one.
+- To renew certificates without asking clients again, use an own certificate and keep its CA key outside the service.
+- Both ports open only after the warmup, like the HTTP port before.
+- The admin dashboard shows the state under **API keys**, panel **HTTPS access**: port, SHA-256 of the CA (in groups of four; copying gives the plain 64 digits, as Genesis3 expects them), names, creation and end date, and what to do when HTTPS does not run.
+- Clients get port, fingerprints and CA from `GET /v1/tls` (see [docs/API_DOCUMENTATION.md](x:/dev/G3_WHISPER/docs/API_DOCUMENTATION.md)). The log line `[G3_TLS] HTTPS on ...` shows the CA's SHA-256 too: compare it once, the answer over plain HTTP could be forged on the way.
+- When HTTPS cannot start (port in use, unreadable certificate, mistyped setting), the HTTP port still runs. The log says `[G3_TLS] ERROR: HTTPS is NOT available`, and `GET /v1/tls` shows `enabled: false` with an `error` code. Clients that have used HTTPS before must report that and not fall back to HTTP on their own.
+- Key file rights: on Linux the generated `server.key` is 0600 and set back to it at every start; an own key that every user can read gets a warning and is not changed. On Windows the generated key is readable by the service account, SYSTEM and Administrators only, but the rights are set once, at its creation, and not checked later; for an own key check them yourself.
+- Behind a gateway (G3 Bridge, Caddy, nginx) nothing changes: it keeps using the HTTP port. Do not pass `/v1/tls` on, its port belongs to this machine and not to the gateway.
+- Admin dashboard: use one of the two addresses per browser. After a login over HTTPS browsers refuse the session cookie of the HTTP address on the same host until you log out there.
+
 ## Environment Variables
 
 The most important environment variables:
@@ -776,6 +804,8 @@ The most important environment variables:
 - `GENESIS_GPU_LEASE_PATH`
   - optional path to a file lock shared with another GPU process on the same card that honours the same lease
   - when unset, each process keeps only its existing in-process GPU serialization
+- `G3_TLS_ENABLED`, `G3_TLS_NAMES` and the other `G3_TLS_*` variables
+  - the optional HTTPS port, see [HTTPS Access](#https-access-optional)
 - `DIA_SERVER_BASE_URL`, `DIA_SERVER_API_KEY`, `DIA_REQUEST_TIMEOUT_SECONDS` are no longer read (the external
   G3_DIA service was removed); an old `.env` that still sets them is ignored
 
@@ -795,6 +825,8 @@ Important files:
   - admin users, browser sessions, and client API key metadata
 - `logs/transcription_log.jsonl`
   - JSONL log of transcription requests
+- `logs/tls/`
+  - CA, certificate and private key of the optional HTTPS port, created when it is first switched on; never replaced on its own
 - `logs/debug-audio/`
   - temporary, byte-identical original uploads retained only while the opt-in history-audio debug setting is enabled
   - purged when the setting is disabled and on every server start and shutdown; audio never enters the JSONL log
@@ -1036,6 +1068,8 @@ Active open routes:
 - `POST /v2/audio/process`
 - `GET /v2/capabilities`
 - `GET /v1/models`
+- `GET /v1/load`
+- `GET /v1/tls` (never needs a key)
 - `POST /v1/audio/transcriptions`
 - `GET /docs`
 - `GET /openapi.json`
@@ -1198,7 +1232,8 @@ prints one hash per file.
 - `frontend/src/ServedModelsPanel.tsx` + `frontend/src/served-models.css`: the Models page core (download, delete,
   Loaded/Default, per-model overrides, apply bar) and the header helpers `servedStateBadge` / `servedModelsChip`;
   each repo maps its API into the component's types with a small adapter in repo code
-- backend `g3_gpu.py`
+- `frontend/src/TlsPanel.tsx`: panel "HTTPS access" on the API keys tab
+- backend `g3_gpu.py`, `g3_load.py`, `g3_tls.py`
 
 ## Known Quirks and Specifics
 

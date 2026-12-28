@@ -6,11 +6,11 @@ from contextlib import asynccontextmanager
 from pathlib import Path, PurePosixPath
 from typing import Union
 
-import uvicorn
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse, HTMLResponse
 
 from .g3_load import install_load_meter
+from .g3_tls import add_tls_route, run_server
 from .genesis_whisper_server_admin import create_admin_api
 from .genesis_whisper_server_api import create_api, process_local_asr_batch
 from .genesis_whisper_server_batching import WhisperBatchManager
@@ -299,6 +299,8 @@ install_load_meter(
     authorize=authorize_api_key,
     queue_probe=_whisper_queue_depth,
 )
+# GET /v1/tls (shared G3 TLS access, schema 1): the optional HTTPS port and its certificate. No key: public data only.
+add_tls_route(app)
 
 
 def _frontend_index_response() -> Union[HTMLResponse, FileResponse]:
@@ -461,4 +463,5 @@ if __name__ == "__main__":
     print("Start page: http://127.0.0.1:7861/", file=sys.stderr)
     print("Admin: http://127.0.0.1:7861/admin", file=sys.stderr)
     print("API: POST http://127.0.0.1:7861/transcribe/", file=sys.stderr)
-    uvicorn.run(app, host="0.0.0.0", port=7861)
+    # uvicorn.run, plus the HTTPS port when G3_TLS_ENABLED is set (off by default).
+    run_server(app, service="whisper", host="0.0.0.0", port=7861, tls_dir=PROJECT_ROOT / "logs" / "tls")

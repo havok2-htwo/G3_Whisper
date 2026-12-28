@@ -51,6 +51,7 @@ import { ServedModelsPanel, servedModelsChip, servedStateBadge } from "./ServedM
 import type { ServedEntry } from "./ServedModelsPanel";
 import { deviceLabeler, servedCatalog, servedFields, servedSaved, servedStates, toLoadedModels } from "./servedModels";
 import { KeepEdits, mergeServerSettings } from "./settingsForm";
+import { TlsPanel } from "./TlsPanel";
 import { ToastHost, toast } from "./Toasts";
 import { useVisiblePolling } from "./usePolling";
 
@@ -2631,6 +2632,7 @@ export default function App() {
             onChanged={() => void refreshApiKeys()}
           />
         )}
+        {tab === "api-keys" && <TlsPanel />}
 
         {/* ------------------------------------------------------------------------------ Account */}
         {tab === "account" && (

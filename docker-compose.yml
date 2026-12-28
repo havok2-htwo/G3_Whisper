@@ -23,6 +23,9 @@
 # The two GPU services share the single GPU by design. The first start is slow —
 # models are downloaded into the named volumes on first boot. Admin UIs use
 # username/password (default admin/admin, forced change on first login).
+#
+# HTTPS (optional, off by default): set G3_TLS_ENABLED=1 and G3_TLS_NAMES=<IP or name of this host> in .env, which
+# both services read, and publish 17861 and 18091 with the commented lines below. See docs/README.docker.md.
 
 name: g3-voice
 
@@ -36,6 +39,8 @@ services:
     restart: unless-stopped
     ports:
       - "7861:7861"
+      # Optional HTTPS port of Whisper (same number inside and outside)
+      # - "17861:17861"
     env_file:
       - path: .env
         required: false
@@ -66,6 +71,8 @@ services:
     restart: unless-stopped
     ports:
       - "8091:8091"
+      # Optional HTTPS port of OmniVoice (same number inside and outside)
+      # - "18091:18091"
     env_file:
       - path: .env
         required: false
