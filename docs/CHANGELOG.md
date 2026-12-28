@@ -22,7 +22,7 @@ Dieses Dokument wird bewusst knapp gehalten und bei kuenftigen Arbeiten fortgesc
   - Der Batch-Worker haelt nach dem letzten Auftrag Aufnahme und Transkript nicht mehr bis zum naechsten im Speicher.
   - Aufgeraeumt wird vor dem Laden der Modelle, also auch dann, wenn ein Modell haengt oder der Start scheitert.
   - Fehler, die niemand abfaengt (Threads, Hauptthread, `__del__`), stehen im Log des Dienstes nur noch mit Typ und Codestelle; den vollen Text gibt es nur bei Debug in `logs/debug.log`.
-  - API-Schluessel: Gespeichert und angezeigt wird nur noch der Tag der letzten Nutzung, nicht die Uhrzeit. Werte aelterer Versionen kuerzt der Start; `usage.last_used_at` in `GET /api/admin/api-keys` ist `2026-12-28` statt eines Zeitstempels.
+  - API-Schluessel: Gespeichert und angezeigt wird nur noch der Tag der letzten Nutzung, nicht die Uhrzeit. Werte aelterer Versionen kuerzt die erste Anfrage oder Anmeldung nach dem Start; `usage.last_used_at` in `GET /api/admin/api-keys` ist `2026-12-28` statt eines Zeitstempels.
   - Rueckweg auf eine Version ohne den Schalter: vorher Debug ausschalten, siehe README ("Privacy and Debug Recording").
   - `GET /v1/load` merkt sich Absender nur noch als Hash mit Zufallswert je Start.
   - Gemeinsames Modul `backend/g3_debug.py` (byteidentisch in den G3-Diensten). Tests: `tests/test_g3_debug.py`, `tests/test_g3_load_sender.py` (gemeinsam), `tests/test_debug_switch.py`, `tests/test_tls_route.py`.
