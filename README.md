@@ -783,12 +783,16 @@ Off by default. With `G3_TLS_ENABLED=1` the server also listens on `https://<hos
 Set them in `.env` in the project root (the server reads it at the start) or as environment variables of the server process; a variable that is already set wins over `.env`. A change needs a restart. `docker-compose.yml` hands the same `.env` to Whisper and OmniVoice, see [docs/README.docker.md](x:/dev/G3_WHISPER/docs/README.docker.md).
 
 - The first start creates a CA of its own and a server certificate for 5 years (`server.key`, `server.pem`, `ca.pem`). The CA's key is never written, so nobody can issue further certificates with it. Back up `logs/tls` like a password.
-- Later starts use the same files. They are never replaced or renewed on their own, also not when a file is missing or damaged (HTTPS stays off then), because clients remember the CA; from 60 days before the end the log warns. For a new certificate (other names, new term) stop the server, delete the directory, start again, and make the clients trust the new one.
+- Later starts use the same files. They are never replaced or renewed on their own, also not when a file is missing or damaged (HTTPS stays off then), because clients remember the CA. For a new certificate (other names, new term) stop the server, delete the directory, start again, and make the clients trust the new one.
+- The end date is checked at the start and once a day: from 60 days before the end the log warns once a day. After the end `GET /v1/tls` shows `enabled: false` with `certificate_expired`. The port stays open, so clients report the expired certificate themselves, and a wrong clock on this machine cuts nobody off.
 - To renew certificates without asking clients again, use an own certificate and keep its CA key outside the service.
 - Both ports open only after the warmup, like the HTTP port before.
 - The admin dashboard shows the state under **API keys**, panel **HTTPS access**: port, SHA-256 of the CA (in groups of four; copying gives the plain 64 digits, as Genesis3 expects them), names, creation and end date, and what to do when HTTPS does not run.
 - Clients get port, fingerprints and CA from `GET /v1/tls` (see [docs/API_DOCUMENTATION.md](x:/dev/G3_WHISPER/docs/API_DOCUMENTATION.md)). The log line `[G3_TLS] HTTPS on ...` shows the CA's SHA-256 too: compare it once, the answer over plain HTTP could be forged on the way.
 - When HTTPS cannot start (port in use, unreadable certificate, mistyped setting), the HTTP port still runs. The log says `[G3_TLS] ERROR: HTTPS is NOT available`, and `GET /v1/tls` shows `enabled: false` with an `error` code. Clients that have used HTTPS before must report that and not fall back to HTTP on their own.
+- After `port_unavailable`, `listener_stopped` and `certificate_error` the server tries HTTPS again about every 30 s, without a restart and without ever creating a certificate or CA on the way: it uses the certificate it has loaded, or the files once they are restored. The log shows the fault and the recovery, not every attempt. Other faults need a restart.
+- Monitor `GET /v1/tls` over HTTP and alert when `enabled` is not `true`. `/health` and systemd stay green when only HTTPS is down, and clients without a fallback then lose the service.
+- `curl` on Windows (Schannel) refuses the connection in spite of the right `--cacert`, because the CA has no revocation list; add `--ssl-no-revoke`.
 - Key file rights: on Linux the generated `server.key` is 0600 and set back to it at every start; an own key that every user can read gets a warning and is not changed. On Windows the generated key is readable by the service account, SYSTEM and Administrators only, but the rights are set once, at its creation, and not checked later; for an own key check them yourself.
 - Behind a gateway (G3 Bridge, Caddy, nginx) nothing changes: it keeps using the HTTP port. Do not pass `/v1/tls` on, its port belongs to this machine and not to the gateway.
 - Admin dashboard: use one of the two addresses per browser. After a login over HTTPS browsers refuse the session cookie of the HTTP address on the same host until you log out there.
@@ -824,7 +828,12 @@ Important files:
 - `logs/genesis_whisper_secrets.json`
   - admin users, browser sessions, and client API key metadata
 - `logs/transcription_log.jsonl`
-  - JSONL log of transcription requests
+  - JSONL log of transcription requests, one line per request: **the full transcript in plain text**, the sender's IP,
+    the time, model and timings, for every client. It is kept without a time limit, is never shortened or rotated, and
+    there is no setting to switch it off; HTTPS protects the way to the server, not this file. Whoever needs the texts
+    gone deletes the file (the next request starts a new one)
+  - a new file is readable by the service account only (0600 on Linux); the rights of an existing file are not
+    changed: `chmod 600 logs/transcription_log.jsonl`
 - `logs/tls/`
   - CA, certificate and private key of the optional HTTPS port, created when it is first switched on; never replaced on its own
 - `logs/debug-audio/`
@@ -1070,6 +1079,7 @@ Active open routes:
 - `GET /v1/models`
 - `GET /v1/load`
 - `GET /v1/tls` (never needs a key)
+- `GET /health` (never needs a key): JSON with the served models and their state, always `200` while the server answers
 - `POST /v1/audio/transcriptions`
 - `GET /docs`
 - `GET /openapi.json`

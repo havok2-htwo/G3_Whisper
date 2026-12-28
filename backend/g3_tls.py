@@ -9,11 +9,16 @@ imported, and GET /v1/tls answers {"schema": 1, "enabled": false}. On means:
   keys, load meter) over HTTPS, TLS 1.2 or newer, HTTP/1.1. The app's lifespan runs once: the HTTPS port opens when
   the app has started and has finished its requests before the app shuts down;
 - a problem with HTTPS (port in use, unreadable certificate, missing package) never stops the HTTP service. It is
-  written to stderr and GET /v1/tls answers enabled=false with a short `error` code;
+  written to stderr and GET /v1/tls answers enabled=false with a short `error` code. After port_unavailable,
+  listener_stopped and certificate_error HTTPS is tried again every 30 s, with the certificate that is there: only the
+  first attempt after the start may create one. The log tells changes only, not every attempt;
 - first start (directory missing or empty): a CA of its own (EC P-256) signs one server certificate, valid for 5 years.
   The CA key exists in memory only and is never written. The files (server.key, server.pem, ca.pem) are reused on every
   later start and never replaced or renewed, also not when some are missing or damaged: clients remember the CA. Delete
-  the directory to get a new certificate.
+  the directory and restart to get a new certificate;
+- from 60 days before the certificate ends the log warns once a day. After the end GET /v1/tls answers enabled=false
+  with certificate_expired. The port stays open: clients then see for themselves that the certificate has expired, and
+  if only this machine's clock is wrong they are not cut off.
 
 Environment (read when the server starts):
 
@@ -63,7 +68,7 @@ import subprocess
 import sys
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
@@ -73,6 +78,9 @@ PORT_OFFSET = 10000
 VALID_DAYS = 5 * 365 + 1
 BACKDATE = dt.timedelta(days=1)  # generated certificates are valid from a day earlier, for clients with a slow clock
 EXPIRY_WARNING_DAYS = 60
+EXPIRY_CHECK_S = 24 * 3600.0
+RETRY_S = 30.0
+RETRY_CODES = frozenset({"port_unavailable", "listener_stopped", "certificate_error"})  # faults that can pass
 KEY_NAME, CERT_NAME, CA_NAME = "server.key", "server.pem", "ca.pem"
 STAGING_NAME = ".new"
 MAX_CA_PEM, MAX_NAMES = 16 * 1024, 32 * 1024  # characters; clients accept a GET /v1/tls answer of up to 64 KiB
@@ -96,6 +104,24 @@ def _log(message: str) -> None:
     print(f"[G3_TLS] {message}", file=sys.stderr, flush=True)
 
 
+_warned: set[str] = set()
+
+
+def _warn(message: str) -> None:
+    """Once per process: the certificate files may be read again every RETRY_S."""
+    if message not in _warned:
+        _warned.add(message)
+        _log(f"WARNING: {message}")
+
+
+def _now() -> dt.datetime:
+    return dt.datetime.now(dt.timezone.utc)
+
+
+def _iso(when: dt.datetime) -> str:
+    return when.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 # ---------------------------------------------------------------- GET /v1/tls
 
 
@@ -113,12 +139,12 @@ def _payload(
             port=port,
             cert_sha256=material.cert_sha256,
             ca_sha256=material.ca_sha256,
-            not_after=material.not_after.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            not_after=_iso(material.not_after),
             names=list(material.names),
             ca_pem=material.ca_pem,
         )
         if material.created is not None:
-            body["created"] = material.created.strftime("%Y-%m-%dT%H:%M:%SZ")
+            body["created"] = _iso(material.created)
     if error is not None:
         body["error"] = error
     return body
@@ -129,7 +155,10 @@ _status: dict[str, Any] = _payload()
 
 def tls_payload() -> dict[str, Any]:
     """JSON body of GET /v1/tls. For services with their own route code."""
-    return dict(_status)
+    status = _status
+    if status["enabled"] and status["not_after"] <= _iso(_now()):  # this format sorts by time
+        return _payload(error="certificate_expired")
+    return dict(status)
 
 
 def _set_status(status: dict[str, Any]) -> None:
@@ -167,6 +196,7 @@ class Settings:
     cert_file: Optional[Path] = None
     key_file: Optional[Path] = None
     ca_file: Optional[Path] = None
+    create: bool = True  # a missing certificate may be generated
 
 
 def read_settings(
@@ -364,8 +394,8 @@ def _generate(settings: Settings, x509: Any) -> None:
     wanted = settings.names or _own_names(x509)
     names = list(dict.fromkeys(_general_name(x509, name) for name in (*wanted, "localhost", "127.0.0.1", "::1")))
     if not settings.names and _in_container():
-        _log("WARNING: inside a container the own host name and IP are not the ones clients use. Set G3_TLS_NAMES to "
-             "the IPs and names of the host, delete the certificate directory and restart.")
+        _warn("inside a container the own host name and IP are not the ones clients use. Set G3_TLS_NAMES to "
+              "the IPs and names of the host, delete the certificate directory and restart.")
     target = settings.directory
     target.mkdir(mode=0o700, parents=True, exist_ok=True)
     staging = target / STAGING_NAME
@@ -393,22 +423,22 @@ def _generate(settings: Settings, x509: Any) -> None:
 
 
 def _own_files(settings: Settings, x509: Any) -> tuple[Path, Path, Path]:
-    """(certificate, key, CA) in the certificate directory; generated when the directory is missing or empty."""
+    """(certificate, key, CA) in the certificate directory; generated when it is missing or empty (settings.create)."""
     folder = settings.directory
     files = (folder / CERT_NAME, folder / KEY_NAME, folder / CA_NAME)
-    if not folder.exists() or (folder.is_dir() and not any(folder.iterdir())):
+    if settings.create and (not folder.exists() or (folder.is_dir() and not any(folder.iterdir()))):
         _generate(settings, x509)
     missing = [file.name for file in files if not file.is_file()]
     if missing:
         raise TlsError(
             "certificate_error",
-            f"{folder} exists but lacks {', '.join(missing)}. Nothing was replaced: restore the files, or delete the "
-            "directory for a new certificate (clients must then trust the new one)",
+            f"{folder} lacks {', '.join(missing)}. Nothing was replaced: restore the files, or delete the directory "
+            "and restart for a new certificate (clients must then trust the new one)",
         )
     if _in_container() and _on_root_file_system(folder):
-        _log(f"WARNING: {folder} is not on a volume. A new container gets a new CA, which clients must trust again.")
+        _warn(f"{folder} is not on a volume. A new container gets a new CA, which clients must trust again.")
     if _key_mode(files[1]) & 0o077:
-        _log(f"WARNING: {files[1]} was accessible to other users; setting it back to 0600.")
+        _warn(f"{files[1]} was accessible to other users; setting it back to 0600.")
         os.chmod(files[1], 0o600)
     return files
 
@@ -441,7 +471,7 @@ def _check_trust(context: ssl.SSLContext, ca_pem: str) -> None:
     except ssl.SSLCertVerificationError as exc:
         if exc.verify_code not in (9, 10):  # not yet valid, expired: may be this machine's clock
             raise ValueError(f"the server certificate does not lead to the given CA: {exc.verify_message}") from exc
-        _log(f"WARNING: clients will refuse the server certificate: {exc.verify_message}.")
+        _warn(f"clients will refuse the server certificate: {exc.verify_message}.")
 
 
 def _certificate_names(x509: Any, leaf: Any) -> tuple[str, ...]:
@@ -452,20 +482,23 @@ def _certificate_names(x509: Any, leaf: Any) -> tuple[str, ...]:
     return tuple(str(name.value) for name in names if isinstance(name, (x509.IPAddress, x509.DNSName)))
 
 
-def _check_leaf(settings: Settings, x509: Any, leaf: Any, names: tuple[str, ...]) -> None:
-    left = leaf.not_valid_after_utc - dt.datetime.now(dt.timezone.utc)
+def _check_expiry(not_after: dt.datetime) -> None:
+    left = not_after - _now()
     if left.days < EXPIRY_WARNING_DAYS:
-        state = "has EXPIRED" if left.total_seconds() < 0 else f"expires in {left.days} days"
+        state = "has EXPIRED: clients refuse it" if left.total_seconds() <= 0 else f"expires in {left.days} days"
         _log(f"WARNING: the server certificate {state}. It is not renewed automatically.")
+
+
+def _check_leaf(settings: Settings, x509: Any, leaf: Any, names: tuple[str, ...]) -> None:
     if not names:
-        _log("WARNING: the server certificate has no IP or host name (subjectAltName); clients will refuse it.")
+        _warn("the server certificate has no IP or host name (subjectAltName); clients will refuse it.")
     if sum(map(len, names)) > MAX_NAMES:
         raise ValueError("the server certificate has too many names")
     if settings.cert_file is None:  # G3_TLS_NAMES is only about the generated one
         absent = [name for name in settings.names if str(_general_name(x509, name).value) not in names]
         if absent:
-            _log(f"WARNING: the existing certificate does not cover {', '.join(absent)} from G3_TLS_NAMES and is not "
-                 "replaced. Delete the certificate directory to get a new one.")
+            _warn(f"the existing certificate does not cover {', '.join(absent)} from G3_TLS_NAMES and is not "
+                  "replaced. Delete the certificate directory and restart to get a new one.")
 
 
 def prepare(settings: Settings) -> Material:
@@ -479,7 +512,7 @@ def prepare(settings: Settings) -> Material:
             if ca_file is None:
                 raise TlsError("config_error", "an own certificate needs the CA clients should trust")
             if _key_mode(key_file) & 0o007:
-                _log(f"WARNING: every user of this machine can access the key {key_file}. Its rights are not changed.")
+                _warn(f"every user of this machine can access the key {key_file}. Its rights are not changed.")
         else:
             cert_file, key_file, ca_file = _own_files(settings, x509)
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -495,6 +528,7 @@ def prepare(settings: Settings) -> Material:
         names = _certificate_names(x509, leaf)
         _check_trust(context, ca_pem)
         _check_leaf(settings, x509, leaf, names)
+        _check_expiry(leaf.not_valid_after_utc)
     except (OSError, ValueError, subprocess.SubprocessError) as exc:  # ssl.SSLError is an OSError
         raise TlsError("certificate_error", f"certificate not usable: {exc}") from exc
     return Material(
@@ -566,7 +600,10 @@ class _TwoPorts:
         self.state: dict[str, Any] = {}  # lifespan state, which uvicorn hands to the HTTP requests only
         self.running = 0  # requests in progress on the HTTPS port
         self.closing = False
-        self.ready = asyncio.Event()
+        self.serving = False  # the HTTPS port is open; False also between two attempts
+        self.fault: Optional[tuple[str, str]] = None  # the one in the log
+        self.next_expiry_check = 0.0
+        self.ready = asyncio.Event()  # the first attempt is over
         self.task: Optional[asyncio.Task[None]] = None
 
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
@@ -582,8 +619,8 @@ class _TwoPorts:
                 self.closing = True
                 if not self.ready.is_set():
                     await asyncio.wait({self.task}, timeout=SHUTDOWN_GRACE_S)
-                    if not self.ready.is_set():
-                        self.task.cancel()  # still being prepared, no HTTPS request can be running
+                if not self.ready.is_set() or not self.serving:
+                    self.task.cancel()  # being prepared or waiting for the next attempt: no HTTPS port to close
                 await asyncio.wait({self.task})
             return message
 
@@ -615,26 +652,48 @@ class _TwoPorts:
 
     def _failed(self, exc: TlsError) -> None:
         _set_status(_payload(error=exc.code))
-        _log(f"ERROR: HTTPS is NOT available ({exc.code}): {exc}. The HTTP port keeps working.")
+        if self.fault != (exc.code, str(exc)):
+            self.fault = (exc.code, str(exc))
+            again = f" HTTPS is tried again every {RETRY_S:.0f} s." if exc.code in RETRY_CODES else ""
+            _log(f"ERROR: HTTPS is NOT available ({exc.code}): {exc}. The HTTP port keeps working.{again}")
 
     async def _run(self) -> None:
-        sock = None
+        settings: Optional[Settings] = None
+        material: Optional[Material] = None  # kept once it is loaded: later attempts do not read the files again
         try:
-            settings = read_settings(*self.args)
-            material = await _in_daemon_thread(prepare, settings)
-            sock = _bind(settings.host, settings.port)
-            await self._serve(settings, material, sock)
-            if not self._http_ends():
-                raise TlsError("listener_stopped", "the HTTPS server ended while the service is running")
-            _set_status(_payload())
-        except TlsError as exc:
-            self._failed(exc)
-        except Exception as exc:  # noqa: BLE001 - HTTPS must never take the HTTP service down
-            self._failed(TlsError("internal_error", f"{type(exc).__name__}: {exc}"))
+            while not self._http_ends():
+                try:
+                    settings = settings or read_settings(*self.args)
+                    if material is None:
+                        material = await _in_daemon_thread(prepare, settings)
+                        self.next_expiry_check = time.monotonic() + EXPIRY_CHECK_S
+                    await self._open(settings, material)
+                    if self._http_ends():
+                        _set_status(_payload())
+                        return
+                    raise TlsError("listener_stopped", "the HTTPS server ended while the service is running")
+                except TlsError as exc:
+                    fault = exc
+                except Exception as exc:  # noqa: BLE001 - HTTPS must never take the HTTP service down
+                    fault = TlsError("internal_error", f"{type(exc).__name__}: {exc}")
+                self._failed(fault)
+                self.ready.set()
+                if settings is None or fault.code not in RETRY_CODES or self._http_ends():
+                    return
+                settings = replace(settings, create=False)  # clients remember the CA: never a new one on the way
+                await asyncio.sleep(RETRY_S)
         finally:
             self.ready.set()
-            if sock is not None:
-                sock.close()
+
+    async def _open(self, settings: Settings, material: Material) -> None:
+        # In a thread: looking up a host name in G3_TLS_HOST may take long.
+        sock = await _in_daemon_thread(_bind, settings.host, settings.port)
+        self.serving = True
+        try:
+            await self._serve(settings, material, sock)
+        finally:
+            self.serving = False
+            sock.close()
 
     def _http_ends(self) -> bool:
         return self.closing or bool(self.http_server is not None and self.http_server.should_exit)
@@ -656,12 +715,19 @@ class _TwoPorts:
                 await server.serve(sockets=[sock])
             except SystemExit as exc:  # would end the process from inside a task
                 raise TlsError("listener_stopped", f"uvicorn gave up with exit code {exc.code}") from exc
+            except Exception as exc:  # noqa: BLE001
+                raise TlsError("listener_stopped", f"the HTTPS server failed: {type(exc).__name__}: {exc}") from exc
+
+        def listening() -> bool:
+            return sock.fileno() != -1 and all(listener.is_serving() for listener in server.servers)
 
         serving = asyncio.create_task(guarded(), name="g3-tls-server")
         idle_since: Optional[float] = None
+        announced = False
         try:
             while not serving.done():
-                if server.started and not self.ready.is_set():
+                if server.started and not announced:
+                    announced, self.fault = True, None
                     _set_status(_payload(enabled=True, port=settings.port, material=material))
                     host = f"[{settings.host}]" if ":" in settings.host else settings.host
                     _log(f"HTTPS on https://{host}:{settings.port}, same API as the HTTP port. CA SHA-256 "
@@ -674,11 +740,18 @@ class _TwoPorts:
                     idle_since = None if self.running else idle_since or time.monotonic()
                     if idle_since is not None and time.monotonic() - idle_since > SHUTDOWN_GRACE_S:
                         break  # only connections whose peer does not answer the TLS close are left
-                await asyncio.wait({serving}, timeout=0.1 if self.ready.is_set() else 0.01)
+                elif announced and not listening():  # requests that are running are still answered
+                    raise TlsError("listener_stopped", "the HTTPS port no longer accepts connections")
+                if time.monotonic() >= self.next_expiry_check:
+                    self.next_expiry_check = time.monotonic() + EXPIRY_CHECK_S
+                    _check_expiry(material.not_after)
+                await asyncio.wait({serving}, timeout=0.1 if announced else 0.01)
             else:
                 await serving  # raise what ended it
         finally:
             serving.cancel()
+            for listener in getattr(server, "servers", ()):  # uvicorn leaves them open when it fails
+                listener.close()
 
 
 def build_server(app: Any, *, service: str, host: str, port: int, tls_dir: Any, **uvicorn_kwargs: Any) -> Any:

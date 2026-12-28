@@ -30,7 +30,7 @@ OpenAPI / interactive docs:
 Open/public routes:
 
 - no API key is required while no client API keys exist
-- once at least one client API key exists, clients of `/transcribe/`, `/v1/audio/transcriptions`, `/v1/models` and `/v2/audio/process` must send `Authorization: Bearer <key>` or `X-API-Key: <key>`; `/v2/capabilities` and `/v1/tls` stay public
+- once at least one client API key exists, clients of `/transcribe/`, `/v1/audio/transcriptions`, `/v1/models` and `/v2/audio/process` must send `Authorization: Bearer <key>` or `X-API-Key: <key>`; `/v2/capabilities`, `/v1/tls` and `/health` stay public
 - the logged-in admin session is accepted instead of a key (the admin Playground); an explicitly sent wrong key is still a 401
 
 Protected admin routes:
@@ -1055,6 +1055,24 @@ call in the request). `?history=1` adds `history`.
   empty without NVML.
 - `history`: 15 minutes in 90 buckets of 10 s, oldest first, empty buckets as zeros; `others_busy` excludes the caller.
 
+### `GET /health`
+
+Whether the server answers, and the state of its models. Needs no API key and names no paths, devices or error texts:
+
+```json
+{"ok": true, "service": "G3_WHISPER", "default_model": "CohereLabs/cohere-transcribe-2.0",
+ "served_models": ["CohereLabs/cohere-transcribe-2.0", "openai/whisper-large-v3-turbo"],
+ "loaded_models": ["CohereLabs/cohere-transcribe-2.0"],
+ "model_states": {"CohereLabs/cohere-transcribe-2.0": "resident", "openai/whisper-large-v3-turbo": "failed"}}
+```
+
+- Always `200` while the server answers, also when a model is not loaded. To know whether requests will work, look at
+  `model_states[default_model]`: `resident` (in memory), `loading`, `failed` (the last load failed), `not_loaded`.
+- `served_models`: the configured models, default first. `loaded_models`: those in memory right now.
+- During the start (warmup) no port is open yet, so there is no answer at all.
+- Servers before this version answer `200` with the HTML landing page: check the content type before reading JSON.
+- HTTPS is not part of it, see `GET /v1/tls`.
+
 ### `GET /v1/tls`
 
 HTTPS access of this service (shared G3 module, schema 1). Needs no API key, holds public data only,
@@ -1073,9 +1091,15 @@ HTTPS access of this service (shared G3 module, schema 1). Needs no API key, hol
   `names`: IPs and host names in the certificate, without prefix. `not_after`: ISO 8601 in UTC.
 - `created` (ISO 8601 in UTC, information only): when this service made the certificate and its CA. Missing with an own
   certificate (`G3_TLS_CERT_FILE`).
-- Switched off: `{"schema": 1, "enabled": false}`. Switched on but not running: the same plus `error`, one of
-  `config_error`, `certificate_error`, `cryptography_missing`, `port_unavailable`, `not_ready` (still being prepared,
-  ask again), `listener_stopped`, `no_lifespan`, `internal_error`; the reason is in the server log.
+- Switched off: `{"schema": 1, "enabled": false}`. Switched on but not usable: the same plus `error`, one of
+  `config_error`, `certificate_error`, `certificate_expired`, `cryptography_missing`, `port_unavailable`, `not_ready`
+  (still being prepared, ask again), `listener_stopped`, `no_lifespan`, `internal_error`; the reason is in the server log.
+- After `port_unavailable`, `listener_stopped` and `certificate_error` the server tries again about every 30 s. The error
+  stays until HTTPS is back, then the answer is `enabled: true` as before. No new certificate or CA is created on the way.
+- `certificate_expired`: `not_after` has passed by the server's clock. The HTTPS port still answers, but clients that
+  check the certificate refuse it. The certificate is not renewed on its own.
+- For monitoring: ask this route over HTTP and alert when `enabled` is not `true`. `/health` says nothing about HTTPS.
+- `curl` on Windows needs `--ssl-no-revoke` next to `--cacert`, because the CA has no revocation list.
 - Servers before this version answer 404: treat it like switched off.
 - No silent fallback: a client that has used HTTPS with this address once must not send keys or content over HTTP by
   itself when the answer says `enabled: false`, carries `error`, is 404 or missing. The answer over HTTP can be forged,

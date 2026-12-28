@@ -5,6 +5,7 @@ import asyncio
 import contextlib
 import datetime as dt
 import hashlib
+import importlib.metadata
 import importlib.util
 import json
 import os
@@ -30,6 +31,10 @@ from cryptography.hazmat.primitives.asymmetric import ec  # noqa: E402
 from backend import g3_tls  # noqa: E402
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+finishes_requests = pytest.mark.skipif(
+    importlib.metadata.version("uvicorn").startswith(("0.43.", "0.44.")),
+    reason="this uvicorn cuts off running streams when it shuts down, also without g3_tls and on HTTP",
+)
 
 
 def make_app() -> FastAPI:
@@ -134,6 +139,7 @@ class Service:
 def clean_status(monkeypatch):
     for name in [name for name in os.environ if name.startswith("G3_TLS_")]:
         monkeypatch.delenv(name)
+    g3_tls._warned.clear()
     yield
     g3_tls._set_status(g3_tls._payload())
 
@@ -152,6 +158,32 @@ def start(monkeypatch, tmp_path):
             return stack.enter_context(service)
 
         yield run
+
+
+def until(condition, seconds: float = 20.0) -> None:
+    deadline = time.monotonic() + seconds
+    while not condition():
+        assert time.monotonic() < deadline, "did not happen in time"
+        time.sleep(0.02)
+
+
+def contents(folder: Path) -> dict[str, bytes]:
+    return {file.name: file.read_bytes() for file in folder.iterdir()}
+
+
+@pytest.fixture
+def attempts(monkeypatch):
+    """Tries again at once and counts what the attempts do."""
+    monkeypatch.setattr(g3_tls, "RETRY_S", 0.1)
+    calls = {"prepare": 0, "_bind": 0, "_issue": 0}
+    for name in calls:
+
+        def counted(*args, name=name, real=getattr(g3_tls, name)):
+            calls[name] += 1
+            return real(*args)
+
+        monkeypatch.setattr(g3_tls, name, counted)
+    return calls
 
 
 def peer_certificate(port: int) -> bytes:
@@ -585,9 +617,223 @@ def test_http_port_in_use_ends_the_service_with_one_shutdown(monkeypatch, tmp_pa
     socket.create_server(("127.0.0.1", service.tls_port)).close()
 
 
+# ---------------------------------------------------------------- HTTPS comes back by itself
+
+
+def test_port_that_becomes_free_later(start, attempts, tmp_path, capfd):
+    with socket.create_server(("127.0.0.1", 0)) as taken:
+        service = start(tls_port=taken.getsockname()[1])
+        files = contents(tmp_path / "tls")
+        until(lambda: attempts["_bind"] >= 5)
+        assert service.info() == {"schema": 1, "enabled": False, "error": "port_unavailable"}
+        assert httpx.get(service.http + "/hello", trust_env=False).status_code == 200
+    until(lambda: service.info()["enabled"])
+    with service.client() as client:
+        assert client.get("/hello").status_code == 200
+    assert (attempts["prepare"], attempts["_issue"]) == (1, 1) and contents(tmp_path / "tls") == files
+    service.stop()
+    assert service.app.state.events == ["start", "stop"]
+    log = capfd.readouterr().err
+    assert log.count("HTTPS is NOT available (port_unavailable)") == log.count("HTTPS on https://") == 1
+    assert log.count("[G3_TLS]") == 3  # and the first start
+
+
+@pytest.mark.parametrize("how", ["ends", "fails", "port closed"])
+def test_listener_that_dies_comes_back_with_the_same_ca(start, attempts, monkeypatch, tmp_path, how, capfd):
+    servers = []
+    real = g3_tls._uvicorn_server
+    monkeypatch.setattr(g3_tls, "_uvicorn_server", lambda config: servers.append(real(config)) or servers[-1])
+    service = start()
+    before = service.info()
+    context = ssl.create_default_context(cadata=before["ca_pem"])
+    for path in (tmp_path / "tls").iterdir():  # not even with the files gone is there another certificate
+        path.unlink()
+    monkeypatch.setattr(g3_tls, "RETRY_S", 1.0)
+
+    async def broken(counter):
+        raise RuntimeError("made up")
+
+    def die():
+        if how == "ends":
+            servers[0].should_exit = True
+        elif how == "fails":
+            monkeypatch.setattr(servers[0], "on_tick", broken)
+        else:
+            servers[0].servers[0].get_loop().call_soon_threadsafe(servers[0].servers[0].close)
+        until(lambda: service.info() == {"schema": 1, "enabled": False, "error": "listener_stopped"}, 5)
+        assert httpx.get(service.http + "/hello", trust_env=False).status_code == 200
+
+    if how == "ends":  # what becomes of running requests is up to uvicorn, see finishes_requests
+        die()
+    else:
+        with service.client() as client, client.stream("GET", "/stream?count=12&pause=0.2") as response:
+            parts = response.iter_text()
+            text = next(parts)
+            die()
+            text += "".join(parts)
+        assert text.splitlines()[-1] == "part 11"
+    until(lambda: service.info()["enabled"])
+    assert service.info() == before and len(servers) >= 2
+    with httpx.Client(verify=context, trust_env=False) as client:
+        assert client.get(service.https + "/hello").status_code == 200
+    assert (attempts["prepare"], attempts["_issue"]) == (1, 1) and not list((tmp_path / "tls").iterdir())
+    assert service.stop() < g3_tls.SHUTDOWN_GRACE_S + 3
+    assert service.app.state.events == ["start", *(["stream complete"] if how != "ends" else []), "stop"]
+    log = capfd.readouterr().err
+    assert log.count("HTTPS is NOT available (listener_stopped)") == 1 and log.count("HTTPS on https://") == 2
+
+
+def test_restored_files_are_used_but_never_made_anew(start, attempts, monkeypatch, tmp_path, capfd):
+    folder = tmp_path / "tls"
+    made = g3_tls.prepare(g3_tls.Settings("embed", "0.0.0.0", 18777, folder))
+    files = contents(folder)
+    for name in files:
+        (folder / name).unlink()
+    (folder / "ca.pem").write_bytes(files["ca.pem"])
+    monkeypatch.setattr(g3_tls, "_in_container", lambda: True)
+    monkeypatch.setattr(g3_tls, "_on_root_file_system", lambda folder: True)
+    service = start()
+
+    def more_attempts():
+        seen = attempts["prepare"]
+        until(lambda: attempts["prepare"] >= seen + 3)
+        assert service.info() == {"schema": 1, "enabled": False, "error": "certificate_error"}
+
+    more_attempts()
+    (folder / "ca.pem").unlink()  # the empty directory of a first start: not while the service is running
+    more_attempts()
+    folder.rmdir()
+    more_attempts()
+    assert not folder.exists() and attempts["_issue"] == 1
+    folder.mkdir()
+    (folder / "server.key").write_bytes(b"damaged")
+    (folder / "server.key").chmod(0o600)
+    for name in ("server.pem", "ca.pem"):
+        (folder / name).write_bytes(files[name])
+    more_attempts()
+    (folder / "server.key").write_bytes(files["server.key"])
+    until(lambda: service.info()["enabled"])
+    assert service.info()["ca_sha256"] == made.ca_sha256 and contents(folder) == files
+    log = capfd.readouterr().err
+    assert log.count("ERROR") == 3 and log.count("not on a volume") == 1  # one key, all files, damaged
+
+
+def test_failed_first_creation_is_not_repeated_while_running(start, attempts, monkeypatch, tmp_path):
+    real = g3_tls._rename
+    monkeypatch.setattr(g3_tls, "_rename", lambda *_: (_ for _ in ()).throw(OSError("disk full")))
+    service = start()
+    monkeypatch.setattr(g3_tls, "_rename", real)
+    until(lambda: attempts["prepare"] >= 4)
+    assert service.info()["error"] == "certificate_error"
+    assert attempts["_issue"] == 1 and not list((tmp_path / "tls").iterdir())
+
+
+@pytest.mark.parametrize("env", [{"PORT": "abc"}, {"NAMES": "bad name"}])
+def test_wrong_settings_are_not_tried_again(start, attempts, env):
+    service = start(**env)
+    seen = dict(attempts)
+    time.sleep(0.5)
+    assert attempts == seen and service.info()["error"] == "config_error"
+
+
+def test_shutdown_does_not_wait_for_the_next_attempt(start, monkeypatch):
+    never = threading.Event()
+    with socket.create_server(("127.0.0.1", 0)) as taken:
+        service = start(tls_port=taken.getsockname()[1])  # the next attempt would be in 30 s
+        assert service.stop() < g3_tls.SHUTDOWN_GRACE_S + 3
+        monkeypatch.setattr(g3_tls, "RETRY_S", 0.1)
+        hanging = start(tls_port=taken.getsockname()[1])
+        seen = threading.Event()
+        monkeypatch.setattr(g3_tls, "_bind", lambda *_: seen.set() or never.wait(60))
+        assert seen.wait(10)
+        assert httpx.get(hanging.http + "/hello", trust_env=False).status_code == 200
+        assert hanging.stop() < g3_tls.SHUTDOWN_GRACE_S + 3
+        never.set()
+    assert hanging.app.state.events == ["start", "stop"]
+
+
+# ---------------------------------------------------------------- expiry
+
+
+def test_clock_near_and_after_the_end(start, monkeypatch, capfd):
+    now, shift = g3_tls._now, [dt.timedelta(0)]
+    monkeypatch.setattr(g3_tls, "_now", lambda: now() + shift[0])
+    monkeypatch.setattr(g3_tls, "EXPIRY_CHECK_S", 0.3)
+    service = start()
+    before = service.info()
+
+    shift[0] = dt.timedelta(days=g3_tls.VALID_DAYS - 61)
+    time.sleep(0.8)
+    assert "WARNING" not in capfd.readouterr().err
+    shift[0] += dt.timedelta(days=2)
+    until(lambda: "WARNING: the server certificate expires in 58 days" in capfd.readouterr().err)
+    assert service.info() == before
+    shift[0] += dt.timedelta(days=59)
+    assert service.info() == {"schema": 1, "enabled": False, "error": "certificate_expired"}  # at once
+    until(lambda: "WARNING: the server certificate has EXPIRED" in capfd.readouterr().err)
+    context = ssl.create_default_context(cadata=before["ca_pem"])
+    with httpx.Client(verify=context, trust_env=False) as client:  # only this clock is wrong: nobody is cut off
+        assert client.get(service.https + "/hello").status_code == 200
+        shift[0] = dt.timedelta(0)
+        assert client.get(service.https + "/v1/tls").json() == before
+
+
+def test_expiry_warning_comes_once_a_day(start, monkeypatch, capfd):
+    assert g3_tls.EXPIRY_CHECK_S == 24 * 3600
+    now = g3_tls._now
+    monkeypatch.setattr(g3_tls, "_now", lambda: now() + dt.timedelta(days=g3_tls.VALID_DAYS - 10))
+    start()
+    time.sleep(1)
+    assert capfd.readouterr().err.count("WARNING: the server certificate expires in") == 1
+
+
+def test_certificate_that_ends_while_the_service_is_running(start, tmp_path):
+    from cryptography.hazmat.primitives import hashes, serialization
+
+    key, pem = ec.generate_private_key(ec.SECP256R1()), serialization.Encoding.PEM
+    end = dt.datetime.now(dt.timezone.utc).replace(microsecond=0) + dt.timedelta(seconds=6)
+    name = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, "short")])
+    ca_key = ec.generate_private_key(ec.SECP256R1())
+    ca_name = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, "short CA")])
+
+    def sign(subject, public_key, is_ca, until_then):
+        return (
+            x509.CertificateBuilder().subject_name(subject).issuer_name(ca_name).public_key(public_key)
+            .serial_number(x509.random_serial_number()).not_valid_before(end - dt.timedelta(days=1))
+            .not_valid_after(until_then).add_extension(x509.BasicConstraints(ca=is_ca, path_length=None), critical=True)
+            .add_extension(x509.SubjectAlternativeName([x509.DNSName("localhost")]), critical=False)
+            .sign(ca_key, hashes.SHA256()).public_bytes(pem)
+        )
+
+    own_file, ca_file = tmp_path / "own.pem", tmp_path / "ca.pem"
+    own_file.write_bytes(
+        key.private_bytes(pem, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
+        + sign(name, key.public_key(), False, end)
+    )
+    ca_file.write_bytes(sign(ca_name, ca_key.public_key(), True, end + dt.timedelta(days=1)))
+    service = start(CERT_FILE=own_file, CA_FILE=ca_file)
+    context = ssl.create_default_context(cadata=ca_file.read_text())
+    context.verify_flags &= ~getattr(ssl, "VERIFY_X509_STRICT", 0)  # the certificates here are only the bare minimum
+
+    def connect():
+        with socket.create_connection(("127.0.0.1", service.tls_port), 10) as raw:
+            with context.wrap_socket(raw, server_hostname="localhost"):
+                pass
+
+    assert service.info()["enabled"]
+    connect()
+    until(lambda: not service.info()["enabled"])
+    assert service.info() == {"schema": 1, "enabled": False, "error": "certificate_expired"}
+    time.sleep(1.1)
+    with pytest.raises(ssl.SSLCertVerificationError, match="expired"):  # the port still says what is wrong
+        connect()
+    assert httpx.get(service.http + "/hello", trust_env=False).status_code == 200
+
+
 # ---------------------------------------------------------------- shutdown
 
 
+@finishes_requests
 def test_shutdown_lets_a_running_https_request_finish(start):
     service = start()
     with service.client() as client, client.stream("GET", "/stream?count=6&pause=0.2") as response:
@@ -676,6 +922,7 @@ def test_process_stops_on_a_signal(tmp_path, enabled, sent):
     assert_clean_end(output)
 
 
+@finishes_requests
 @pytest.mark.parametrize("sent", SIGNALS)
 def test_signal_during_a_request_and_with_a_silent_client(tmp_path, sent):
     """As `systemctl restart` in the middle of the work: the HTTPS answer is completed, an idle peer does not hold it."""
@@ -727,9 +974,9 @@ def test_admin_panel_explains_every_error_code():
     panel = PROJECT_ROOT / "frontend" / "src" / "TlsPanel.tsx"
     if not panel.exists():
         pytest.skip("module and test alone, without the frontend")
-    codes = set(re.findall(r'TlsError\(\s*"([a-z][a-z0-9_]*)"', source))
+    codes = set(re.findall(r'(?:TlsError\(\s*|_payload\(error=)"([a-z][a-z0-9_]*)"', source))
     listed = panel.read_text(encoding="utf-8").split("const ERROR_TEXT", 1)[1].split("};", 1)[0]
-    assert codes == set(re.findall(r"^  ([a-z0-9_]+):", listed, re.M)) and len(codes) == 8
+    assert codes == set(re.findall(r"^  ([a-z0-9_]+):", listed, re.M)) and len(codes) == 9
 
 
 def test_default_port_and_payload_is_json(tmp_path):

@@ -340,7 +340,7 @@ def _resident_info(model_id: str) -> Dict[str, Any]:
     return info
 
 
-def _serving_state(model_id: str, served: bool) -> str | None:
+def serving_state(model_id: str, served: bool) -> str | None:
     """resident / loading / failed / not_loaded for a served model (None for a model that is not served)."""
 
     if not served:
@@ -371,7 +371,7 @@ def _model_rows(storage_path: str) -> List[Dict[str, Any]]:
                 "active": model_id == active_model,
                 "served": is_served,
                 "loaded": is_local_model_loaded(model_id),
-                "serving_state": _serving_state(model_id, is_served),
+                "serving_state": serving_state(model_id, is_served),
                 "load_error": get_last_local_asr_load_error(model_id) if is_served else None,
                 **_resident_info(model_id),
             }

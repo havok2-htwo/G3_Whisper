@@ -11,13 +11,14 @@ from fastapi.responses import FileResponse, HTMLResponse
 
 from .g3_load import install_load_meter
 from .g3_tls import add_tls_route, run_server
-from .genesis_whisper_server_admin import create_admin_api
+from .genesis_whisper_server_admin import create_admin_api, serving_state
 from .genesis_whisper_server_api import create_api, process_local_asr_batch
 from .genesis_whisper_server_batching import WhisperBatchManager
 from .genesis_whisper_server_auth import authorize_api_key
 from .genesis_whisper_server_globals import batch_runtime_state, batch_state_lock, current_settings
 from .genesis_whisper_server_history import reset_history_audio_store, shutdown_history_audio_store
 from .genesis_whisper_server_gpu import BACKGROUND, INTERACTIVE, PriorityGpuLock, run_blocking_gpu_phase
+from .genesis_whisper_server_models import served_model_ids
 from .genesis_whisper_server_presets import FIRST_START_PRESET, load_settings_or_first_start_preset
 from .genesis_whisper_server_v2 import create_v2_api, create_v2_capabilities_api
 
@@ -301,6 +302,22 @@ install_load_meter(
 )
 # GET /v1/tls (shared G3 TLS access, schema 1): the optional HTTPS port and its certificate. No key: public data only.
 add_tls_route(app)
+
+
+@app.get("/health")
+async def health():
+    """Public (no key), ids and states only. Always 200 while the server answers, also when a model is not loaded:
+    callers that only look at the status (they got the landing page's 200 here before) must not see a failure."""
+    served = served_model_ids()
+    states = {model_id: serving_state(model_id, True) for model_id in served}
+    return {
+        "ok": True,
+        "service": "G3_WHISPER",
+        "default_model": served[0],
+        "served_models": served,
+        "loaded_models": [model_id for model_id, state in states.items() if state == "resident"],
+        "model_states": states,
+    }
 
 
 def _frontend_index_response() -> Union[HTMLResponse, FileResponse]:
