@@ -39,6 +39,7 @@ import {
   listPresets,
   login,
   logout,
+  portsRequest,
   processAudioV2,
   retryHistoryAudio,
   runBenchmark,
@@ -52,6 +53,7 @@ import { AdminHeader, AuthFrame, TabBar, gpuChipText, useHashTab } from "./Admin
 import { ApiKeysPanel } from "./ApiKeysPanel";
 import { DebugBanner, DebugPanel } from "./DebugPanel";
 import { PerfPanel, clearPerfHistory, fmt, usePerfFeed, usePerfLatest } from "./PerfPanel";
+import { AddressesCard, PortsPanel } from "./PortsPanel";
 import { ServedModelsPanel, servedModelsChip, servedStateBadge } from "./ServedModelsPanel";
 import type { ServedEntry } from "./ServedModelsPanel";
 import { deviceLabeler, servedCatalog, servedFields, servedSaved, servedStates, toLoadedModels } from "./servedModels";
@@ -1498,6 +1500,8 @@ export default function App() {
 
             {liveError && <div className="banner danger" role="status">Live data unavailable: {liveError}</div>}
 
+            <AddressesCard request={portsRequest} onAuthError={(error) => handleApiError(error, "", true)} />
+
             <PerfPanel />
 
             <section className="panel" aria-labelledby="live-title">
@@ -2448,6 +2452,7 @@ export default function App() {
           </form>
         )}
 
+        {tab === "settings" && <PortsPanel request={portsRequest} onAuthError={(error) => handleApiError(error, "", true)} />}
         {tab === "settings" && <DebugPanel state={debug} busy={debugBusy} onSwitch={(on, hours) => void handleSwitchDebug(on, hours)} />}
 
         {/* ------------------------------------------------------------------------------ Benchmark */}

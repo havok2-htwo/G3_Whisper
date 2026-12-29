@@ -11,7 +11,7 @@ from fastapi.responses import FileResponse, HTMLResponse
 
 from . import g3_debug
 from .g3_load import install_load_meter
-from .g3_tls import add_tls_route, run_server
+from .g3_tls import add_ports_routes, add_tls_route, run_server
 from .genesis_whisper_server_admin import create_admin_api, serving_state
 from .genesis_whisper_server_api import create_api, process_local_asr_batch
 from .genesis_whisper_server_audio import remove_orphaned_inputs
@@ -336,6 +336,8 @@ install_load_meter(
 )
 # GET /v1/tls (shared G3 TLS access, schema 1): the optional HTTPS port and its certificate. No key: public data only.
 add_tls_route(app)
+# GET/PUT /api/admin/ports (same module): the HTTP and HTTPS port, and changing the latter while the service runs.
+add_ports_routes(app, authorize=require_admin)
 # GET/PUT /api/admin/debug (shared G3 debug switch).
 g3_debug.add_debug_routes(app, authorize=require_admin)
 

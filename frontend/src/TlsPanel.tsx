@@ -29,7 +29,7 @@ const ERROR_TEXT: Record<string, string> = {
   certificate_expired:
     "The certificate has expired, or the clock of this machine is wrong. Clients refuse it. It is not renewed automatically (README, HTTPS access).",
   cryptography_missing: "The Python package \"cryptography\" is not installed. Install the service's requirements and restart it.",
-  port_unavailable: "The HTTPS port cannot be opened, usually because another program uses it. Free the port; HTTPS then opens by itself within about 30 seconds. Or set another G3_TLS_PORT and restart the service.",
+  port_unavailable: "The HTTPS port cannot be opened, usually because another program uses it. Free the port; HTTPS then opens by itself within about 30 seconds. Or choose another port on the Settings tab, panel Ports.",
   not_ready: "The certificate is still being prepared. HTTPS opens by itself when that is done; if it does not, check that the certificate directory is reachable.",
   listener_stopped: "The HTTPS server stopped while the service is running. It is started again by itself within about 30 seconds; if this stays, look into the service log.",
   no_lifespan: "HTTPS could not be tied to the start of the service. This is a fault of the program, not of your settings.",

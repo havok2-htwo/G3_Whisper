@@ -87,7 +87,8 @@ one setting switches HTTPS on in both:
    start with HTTPS: a container does not know the address of its host, and later changes do not replace the certificate.
 2. In `docker-compose.yml` remove the `#` in front of `"17861:17861"` (Whisper) and `"18091:18091"` (OmniVoice). Keep the
    same number inside and outside, `GET /v1/tls` reports the inner one. If only one port is published, the other
-   service still reports HTTPS as on, but nobody can reach it: publish both.
+   service still reports HTTPS as on, but nobody can reach it: publish both. Before you change an HTTPS port in a
+   dashboard (Settings, panel Ports), publish the new one here too.
 3. `docker compose up -d --build` (OmniVoice needs a checkout that knows `GET /v1/tls`).
 
 Each service makes a CA of its own, so clients see two fingerprints. The certificates live in the volumes

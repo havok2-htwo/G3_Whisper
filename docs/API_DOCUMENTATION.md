@@ -1085,7 +1085,7 @@ HTTPS access of this service (shared G3 module, schema 1). Needs no API key, hol
  "created": "2026-12-28T00:00:00Z"}
 ```
 
-- `port`: HTTPS port on the same host, with the same routes and API keys. `cert_sha256`: SHA-256 of the server
+- `port`: HTTPS port on the same host, with the same routes and API keys. An admin can change it while the service runs. `cert_sha256`: SHA-256 of the server
   certificate (DER). `ca_pem`: the CA to trust for this service only, exactly one certificate of at most 16 KiB.
   `ca_sha256`: SHA-256 of that CA (DER); this is what a client remembers per address. Compute it from `ca_pem` yourself.
   `names`: IPs and host names in the certificate, without prefix. `not_after`: ISO 8601 in UTC.
@@ -1794,6 +1794,31 @@ Purpose:
 `hours` is `1` (default), `8`, `24` or `null` (until it is switched off). `{"on": false}` deletes `logs/debug.log`, the
 texts in the history and the retained audio. Anything else is answered with `422`. Without a completed admin session
 both routes answer `401`.
+
+### `GET /api/admin/ports`
+
+Purpose:
+
+- the addresses to enter in other programs (shared G3 module `backend/g3_tls.py`, schema 1), `Cache-Control: no-store`
+
+```json
+{"schema": 1, "http": {"host": "0.0.0.0", "port": 7861},
+ "https": {"enabled": true, "port": 17900, "saved_port": 17900, "default_port": 17861, "error": null}}
+```
+
+`enabled` and `error` are those of `GET /v1/tls`: only with `enabled: true` can the HTTPS port be used. `port` is the port in use or, with an error, the one being tried. `saved_port` is the one saved by `PUT`, else `null`; `default_port` applies without it (`G3_TLS_PORT` or HTTP port + 10000). All three are `null` while HTTPS is switched off or its settings are wrong.
+
+### `PUT /api/admin/ports`
+
+Purpose:
+
+- changes the HTTPS port
+
+`{"https_port": 17900}` changes the HTTPS port while the service runs, `{"https_port": null}` goes back to the default. Returns the same as GET once the new port answers and is saved. The old port then takes no new connections; requests that are running there are completed, also this one if it came over the old port. The same port again changes nothing (200). Certificate and CA stay the same. Allowed are whole numbers from 1024 to 65535 except the HTTP port, 9090 and 9091.
+
+Errors leave everything as it was: `{"code": "...", "detail": "<sentence>"}` with 400 `invalid_port`, 409 `port_in_use`, 409 `https_off` (HTTPS is switched off or did not start) or 500 `not_saved`. The HTTP port cannot be changed here.
+
+Without a completed admin session both routes answer `401` or `403`, a `PUT` from another site `403`.
 
 ### `GET /api/admin/queue`
 

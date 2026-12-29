@@ -1,4 +1,5 @@
-"""G3 shared TLS access: an optional HTTPS port next to the unchanged HTTP port, plus GET /v1/tls (schema 1).
+"""G3 shared TLS access: an optional HTTPS port next to the unchanged HTTP port, plus GET /v1/tls and
+GET/PUT /api/admin/ports (both schema 1).
 
 Copy verbatim next to g3_load.py (backend/g3_tls.py, or the package of g3_load.py) and do not edit per repo.
 
@@ -23,7 +24,7 @@ imported, and GET /v1/tls answers {"schema": 1, "enabled": false}. On means:
 Environment (read when the server starts):
 
     G3_TLS_ENABLED    1/true/yes/on switches HTTPS on (default off)
-    G3_TLS_PORT       HTTPS port (default: HTTP port + 10000)
+    G3_TLS_PORT       HTTPS port (default: HTTP port + 10000); a port saved with PUT /api/admin/ports goes first
     G3_TLS_HOST       listen address (default: the HTTP listen address)
     G3_TLS_NAMES      comma-separated IPs and host names clients use, for the subjectAltName of a new certificate
                       (default: this machine's host name and primary IP; localhost, 127.0.0.1, ::1 are always in)
@@ -41,10 +42,17 @@ client that has used HTTPS once must not fall back to HTTP by itself when the an
 or is missing. A client must ask only a service it addresses directly: behind a gateway or proxy the port belongs to the
 machine behind it.
 
+GET /api/admin/ports (admins only) tells the HTTP port and the HTTPS port; frontend/src/PortsPanel.tsx shows them.
+PUT {"https_port": 18800} changes the HTTPS port while the service runs, null goes back to the default. First the new port
+opens and answers, then it is saved in <certificate directory>-port.json (next to the directory, which may hold nothing
+else), and only then the old port closes: requests that are running there, streams too, are still completed. If a step
+fails, everything stays as it was. The certificate and its CA do not change. The HTTP port is only shown.
+
 Wiring (G3_EMBED shown):
 
-    from .g3_tls import add_tls_route, run_server
+    from .g3_tls import add_ports_routes, add_tls_route, run_server
     add_tls_route(app)                          # before a catch-all route (/{full_path:path})
+    add_ports_routes(app, authorize=require_admin)
     run_server(app, service="embed", host=DEFAULT_HOST, port=DEFAULT_PORT, tls_dir=LOGS_DIR / "tls")
                                                 # instead of uvicorn.run(app, host=..., port=...)
 
@@ -57,7 +65,9 @@ import asyncio
 import contextlib
 import datetime as dt
 import hashlib
+import inspect
 import ipaddress
+import json
 import os
 import re
 import secrets
@@ -70,11 +80,18 @@ import threading
 import time
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Mapping, Optional
+from typing import Any, Callable, Mapping, Optional
+
+try:
+    from starlette.requests import Request  # FastAPI has to see this type on the routes
+except ImportError:
+    Request = Any  # type: ignore[assignment,misc]
 
 SCHEMA = 1
 TLS_ROUTE = "/v1/tls"
+PORTS_ROUTE = "/api/admin/ports"
 PORT_OFFSET = 10000
+FOREIGN_PORTS = {9090: "Cockpit", 9091: "Prometheus"}
 VALID_DAYS = 5 * 365 + 1
 BACKDATE = dt.timedelta(days=1)  # generated certificates are valid from a day earlier, for clients with a slow clock
 EXPIRY_WARNING_DAYS = 60
@@ -98,6 +115,14 @@ class TlsError(Exception):
     def __init__(self, code: str, message: str) -> None:
         super().__init__(message)
         self.code = code
+
+
+class PortError(Exception):
+    """PUT /api/admin/ports refused: HTTP status, fixed code and a sentence for the admin."""
+
+    def __init__(self, status: int, code: str, message: str) -> None:
+        super().__init__(message)
+        self.status, self.code = status, code
 
 
 def _log(message: str) -> None:
@@ -177,6 +202,128 @@ def add_tls_route(router: Any, path: str = TLS_ROUTE) -> None:
     router.add_api_route(path, g3_tls, methods=["GET"], summary="HTTPS access of this service (G3 /v1/tls)")
 
 
+# ---------------------------------------------------------------- GET/PUT /api/admin/ports
+
+_http: tuple[Optional[str], Optional[int]] = (None, None)  # listen address and port of the HTTP server
+_two_ports: Optional["_TwoPorts"] = None  # None: HTTPS is off
+
+
+def ports_payload() -> dict[str, Any]:
+    """`enabled` and `error` as in GET /v1/tls. `port` is the one in use or, with an error, the one being tried;
+    the three ports are null while HTTPS is off or its settings are wrong."""
+    settings, tls = _two_ports and _two_ports.settings, tls_payload()
+    return {
+        "schema": SCHEMA,
+        "http": {"host": _http[0], "port": _http[1]},
+        "https": {
+            "enabled": tls["enabled"],
+            "port": settings.port if settings else None,
+            "saved_port": settings.saved_port if settings else None,
+            "default_port": settings.default_port if settings else None,
+            "error": tls.get("error"),
+        },
+    }
+
+
+async def change_https_port(port: Any) -> None:
+    """Raises PortError, then nothing has changed. None: back to the default."""
+    problem = None if port is None else _port_problem(port, _http[1])
+    if problem:
+        raise PortError(400, "invalid_port", problem)
+    if _two_ports is None:
+        raise PortError(409, "https_off", "HTTPS is switched off, so there is no HTTPS port to change.")
+    # A task of its own: a client that hangs up cannot stop it halfway.
+    await asyncio.shield(asyncio.create_task(_two_ports.change_port(port)))
+
+
+def add_ports_routes(router: Any, authorize: Callable[[Any], Any], path: str = PORTS_ROUTE) -> None:
+    """Register GET and PUT /api/admin/ports on a FastAPI app or APIRouter, before any catch-all route.
+    `authorize(request)` is the admin gate of the service (sync or async; raises HTTPException to refuse) and has to
+    refuse requests of other sites, as for g3_debug.add_debug_routes."""
+    from starlette.responses import JSONResponse  # noqa: PLC0415
+
+    async def gate(request: Any) -> None:
+        result = authorize(request)
+        if inspect.isawaitable(result):
+            await result
+
+    def answer(body: dict[str, Any], status: int = 200) -> Any:
+        return JSONResponse(body, status, headers={"Cache-Control": "no-store"})
+
+    async def g3_ports(request: Request):
+        await gate(request)
+        return answer(ports_payload())
+
+    async def g3_ports_change(request: Request):
+        await gate(request)
+        try:
+            body = await request.json()
+        except (ValueError, RecursionError):
+            body = None
+        try:
+            if not isinstance(body, dict) or set(body) != {"https_port"}:
+                raise PortError(400, "invalid_port", 'Send {"https_port": 18800}, or null for the default port.')
+            await change_https_port(body["https_port"])
+        except PortError as exc:
+            return answer({"code": exc.code, "detail": str(exc)}, exc.status)
+        return answer(ports_payload())
+
+    router.add_api_route(path, g3_ports, methods=["GET"], summary="HTTP and HTTPS port of this service")
+    router.add_api_route(path, g3_ports_change, methods=["PUT"], summary="Change the HTTPS port")
+
+
+def _port_problem(port: Any, http_port: Optional[int]) -> Optional[str]:
+    if type(port) is not int or not 1024 <= port <= 65535:
+        return "The port must be a whole number from 1024 to 65535."
+    if port == http_port:
+        return f"{port} is the HTTP port of this service."
+    if port in FOREIGN_PORTS:
+        return f"{port} is kept free for {FOREIGN_PORTS[port]}."
+    return None
+
+
+def _port_file(directory: Path) -> Path:
+    return directory.with_name(f"{directory.name}-port.json")
+
+
+def _saved_port(file: Path, http_port: int) -> Optional[int]:
+    try:
+        port = json.loads(file.read_text(encoding="utf-8"))["https_port"]
+        problem = _port_problem(port, http_port)
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, LookupError, TypeError, RecursionError) as exc:
+        port, problem = None, f"{type(exc).__name__}: {exc}"
+    if problem:
+        _warn(f"the saved HTTPS port in {file} is not used, the default applies: {problem}")
+        return None
+    return port
+
+
+def _save_port(file: Path, port: Optional[int]) -> None:
+    """All or nothing. None deletes the file."""
+    if port is None:
+        file.unlink(missing_ok=True)
+    else:
+        file.parent.mkdir(parents=True, exist_ok=True)
+        new = file.with_name(f"{file.name}.new")
+        new.unlink(missing_ok=True)
+        try:
+            _write_new(new, json.dumps({"schema": SCHEMA, "https_port": port}).encode())
+            _rename(new, file, os.replace)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                new.unlink(missing_ok=True)
+            raise
+    if os.name != "nt":
+        with contextlib.suppress(OSError):  # done already; this makes it survive a power cut
+            folder = os.open(file.parent, os.O_RDONLY)
+            try:
+                os.fsync(folder)
+            finally:
+                os.close(folder)
+
+
 # ---------------------------------------------------------------- settings
 
 
@@ -198,6 +345,8 @@ class Settings:
     key_file: Optional[Path] = None
     ca_file: Optional[Path] = None
     create: bool = True  # a missing certificate may be generated
+    default_port: int = 0  # without a saved one
+    saved_port: Optional[int] = None
 
 
 def read_settings(
@@ -226,11 +375,15 @@ def read_settings(
         raise TlsError("config_error", "G3_TLS_KEY_FILE / G3_TLS_CA_FILE need G3_TLS_CERT_FILE")
     if cert_file is not None and path("CA_FILE") is None:
         raise TlsError("config_error", "G3_TLS_CERT_FILE needs G3_TLS_CA_FILE, the CA clients should trust")
+    directory = path("DIR") or Path(tls_dir)
+    saved = _saved_port(_port_file(directory), port)
     return Settings(
         service=service,
         host=value("HOST") or host,
-        port=tls_port,
-        directory=path("DIR") or Path(tls_dir),
+        port=saved or tls_port,
+        default_port=tls_port,
+        saved_port=saved,
+        directory=directory,
         names=tuple(name.strip() for name in value("NAMES").split(",") if name.strip()),
         cert_file=cert_file,
         key_file=key_file or cert_file,
@@ -381,10 +534,10 @@ def _key_mode(path: Path) -> int:
     return 0 if os.name == "nt" else path.stat().st_mode & 0o777
 
 
-def _rename(source: Path, target: Path) -> None:
+def _rename(source: Path, target: Path, move: Callable[[Path, Path], None] = os.rename) -> None:
     for attempt in range(5):
         try:
-            os.rename(source, target)
+            move(source, target)
             return
         except PermissionError:  # Windows: a virus scanner may still hold the new file
             if attempt == 4 or os.name != "nt":
@@ -593,6 +746,107 @@ def _uvicorn_server(config: Any) -> Any:
     return SecondServer(config)
 
 
+class _Listener:
+    """One HTTPS server on one port. There are two for a while after the port was changed: the old one is retired."""
+
+    def __init__(self, both: "_TwoPorts", host: str, port: int, material: Material):
+        import uvicorn  # noqa: PLC0415
+
+        self.both, self.host, self.port = both, host, port
+        # log_config=None: the HTTP server has set up logging, a second setup would drop the service's changes.
+        config = uvicorn.Config(self._app, **{
+            **both.uvicorn_kwargs, "host": host, "port": port, "lifespan": "off", "log_config": None,
+            "interface": "asgi3",  # uvicorn does not recognise a bound method
+        })
+        config.load()
+        config.ssl = material.context
+        self.server = _uvicorn_server(config)
+        self.running = 0  # requests in progress on this port
+        self.retired = False
+        self.sock: Optional[socket.socket] = None
+        self.task: Optional[asyncio.Task[None]] = None
+
+    async def _app(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        scope.setdefault("state", {}).update(self.both.state)
+
+        async def closing_send(message: dict[str, Any]) -> None:
+            if self.retired and message["type"] == "http.response.start":  # no further request on this connection
+                message = {**message, "headers": [*message.get("headers", ()), (b"connection", b"close")]}
+            await send(message)
+
+        self.running += 1
+        try:
+            await self.both.app(scope, receive, closing_send)
+        finally:
+            self.running -= 1
+
+    async def open(self) -> None:
+        """Returns when the port answers; raises TlsError when it cannot."""
+        # In a thread: looking up a host name in G3_TLS_HOST may take long.
+        self.sock = await _in_daemon_thread(_bind, self.host, self.port)
+        self.task = asyncio.create_task(self._serve(), name="g3-tls-listener")
+        self.both.listeners.add(self)
+        self.task.add_done_callback(self._ended)
+        while not self.server.started and not self.task.done():
+            await asyncio.wait({self.task}, timeout=0.01)
+        try:
+            self.check()
+        except TlsError:
+            self.retire()
+            raise
+
+    def _ended(self, task: "asyncio.Task[None]") -> None:
+        self.both.listeners.discard(self)
+        if not task.cancelled():
+            task.exception()  # seen: check() reports it if this is the port in use
+
+    def check(self) -> None:
+        """Raises TlsError when the port is not served any more."""
+        if self.task.done():
+            self.task.result()
+            raise TlsError("listener_stopped", "the HTTPS server ended while the service is running")
+        if self.sock.fileno() == -1 or not all(listener.is_serving() for listener in self.server.servers):
+            raise TlsError("listener_stopped", "the HTTPS port no longer accepts connections")
+
+    def retire(self) -> None:
+        """Nothing new from here on. Requests that are running are still answered, then the server ends."""
+        self.retired = True
+        self._close()
+
+    def _close(self) -> None:
+        for listener in getattr(self.server, "servers", ()):  # uvicorn leaves them open when it fails
+            listener.close()
+        self.sock.close()
+
+    async def _guarded(self) -> None:
+        try:
+            await self.server.serve(sockets=[self.sock])
+        except SystemExit as exc:  # would end the process from inside a task
+            raise TlsError("listener_stopped", f"uvicorn gave up with exit code {exc.code}") from exc
+        except Exception as exc:  # noqa: BLE001
+            raise TlsError("listener_stopped", f"the HTTPS server failed: {type(exc).__name__}: {exc}") from exc
+
+    async def _serve(self) -> None:
+        serving = asyncio.create_task(self._guarded(), name="g3-tls-server")
+        idle_since: Optional[float] = None
+        try:
+            while not serving.done():
+                # A retired port waits for its requests before uvicorn shuts down: some versions cut off streams then.
+                if self.both.http_ends() or (self.retired and not self.running):
+                    self.server.should_exit = True
+                    http_server = self.both.http_server
+                    self.server.force_exit = self.server.force_exit or bool(http_server and http_server.force_exit)
+                    idle_since = None if self.running else idle_since or time.monotonic()
+                    if idle_since is not None and time.monotonic() - idle_since > SHUTDOWN_GRACE_S:
+                        break  # only connections whose peer does not answer the TLS close are left
+                await asyncio.wait({serving}, timeout=0.1 if self.server.started else 0.01)
+            else:
+                await serving  # raise what ended it
+        finally:
+            serving.cancel()
+            self._close()
+
+
 class _TwoPorts:
     """ASGI wrapper around the app for the HTTP server: ties the HTTPS server to the app's lifespan."""
 
@@ -602,9 +856,13 @@ class _TwoPorts:
         self.uvicorn_kwargs = uvicorn_kwargs
         self.http_server: Any = None
         self.state: dict[str, Any] = {}  # lifespan state, which uvicorn hands to the HTTP requests only
-        self.running = 0  # requests in progress on the HTTPS port
+        self.settings: Optional[Settings] = None
+        self.material: Optional[Material] = None  # kept once it is loaded: later attempts do not read the files again
+        self.current: Optional[_Listener] = None  # the HTTPS port in use; None also between two attempts
+        self.listeners: set[_Listener] = set()  # also the retired ones that still answer
+        self.changing = asyncio.Lock()  # one opens a port at a time: _run or change_port
+        self.changed = asyncio.Event()  # wakes _run between two attempts
         self.closing = False
-        self.serving = False  # the HTTPS port is open; False also between two attempts
         self.fault: Optional[tuple[str, str]] = None  # the one in the log
         self.next_expiry_check = 0.0
         self.ready = asyncio.Event()  # the first attempt is over
@@ -623,9 +881,11 @@ class _TwoPorts:
                 self.closing = True
                 if not self.ready.is_set():
                     await asyncio.wait({self.task}, timeout=SHUTDOWN_GRACE_S)
-                if not self.ready.is_set() or not self.serving:
+                if self.current is None:
                     self.task.cancel()  # being prepared or waiting for the next attempt: no HTTPS port to close
                 await asyncio.wait({self.task})
+                while self.listeners:
+                    await asyncio.wait({listener.task for listener in self.listeners})
             return message
 
         async def watched_send(message: dict[str, Any]) -> None:
@@ -646,13 +906,8 @@ class _TwoPorts:
             if not answered:
                 self._failed(TlsError("no_lifespan", "the app does not support ASGI lifespan"))
 
-    async def _tls_app(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
-        scope.setdefault("state", {}).update(self.state)
-        self.running += 1
-        try:
-            await self.app(scope, receive, send)
-        finally:
-            self.running -= 1
+    def http_ends(self) -> bool:
+        return self.closing or bool(self.http_server is not None and self.http_server.should_exit)
 
     def _failed(self, exc: TlsError) -> None:
         _set_status(_payload(error=exc.code))
@@ -661,108 +916,111 @@ class _TwoPorts:
             again = f" HTTPS is tried again every {RETRY_S:.0f} s." if exc.code in RETRY_CODES else ""
             _log(f"ERROR: HTTPS is NOT available ({exc.code}): {exc}. The HTTP port keeps working.{again}")
 
+    def _use(self, listener: _Listener) -> None:
+        """The port clients are told from now on."""
+        self.current, self.fault, material = listener, None, self.material
+        _set_status(_payload(enabled=True, port=listener.port, material=material))
+        host = f"[{listener.host}]" if ":" in listener.host else listener.host
+        _log(f"HTTPS on https://{host}:{listener.port}, same API as the HTTP port. CA SHA-256 "
+             f"{material.ca_sha256}, certificate SHA-256 {material.cert_sha256}, valid until "
+             f"{material.not_after:%Y-%m-%d}.")
+
     async def _run(self) -> None:
-        settings: Optional[Settings] = None
-        material: Optional[Material] = None  # kept once it is loaded: later attempts do not read the files again
+        create = True
         try:
-            while not self._http_ends():
+            while not self.http_ends():
                 try:
-                    settings = settings or read_settings(*self.args)
-                    if material is None:
-                        material = await _in_daemon_thread(prepare, settings)
+                    if self.settings is None:
+                        self.settings = await _in_daemon_thread(read_settings, *self.args)
+                    if self.material is None:
+                        self.material = await _in_daemon_thread(prepare, replace(self.settings, create=create))
                         self.next_expiry_check = time.monotonic() + EXPIRY_CHECK_S
-                    await self._open(settings, material)
-                    if self._http_ends():
-                        _set_status(_payload())
-                        return
-                    raise TlsError("listener_stopped", "the HTTPS server ended while the service is running")
+                    async with self.changing:
+                        if self.current is None:  # else change_port has opened one
+                            listener = _Listener(self, self.settings.host, self.settings.port, self.material)
+                            await listener.open()
+                            self._use(listener)
+                    self.ready.set()
+                    await self._watch()
+                    await asyncio.wait({self.current.task})
+                    _set_status(_payload())
+                    return
                 except TlsError as exc:
                     fault = exc
                 except Exception as exc:  # noqa: BLE001 - HTTPS must never take the HTTP service down
                     fault = TlsError("internal_error", f"{type(exc).__name__}: {exc}")
+                if self.current is not None:
+                    self.current.retire()
+                    self.current = None
                 self._failed(fault)
                 self.ready.set()
-                if settings is None or fault.code not in RETRY_CODES or self._http_ends():
+                if fault.code not in RETRY_CODES or self.http_ends():
                     return
-                settings = replace(settings, create=False)  # clients remember the CA: never a new one on the way
-                await asyncio.sleep(RETRY_S)
+                create = False  # clients remember the CA: never a new one on the way
+                self.changed.clear()
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(self.changed.wait(), RETRY_S)
         finally:
             self.ready.set()
 
-    async def _open(self, settings: Settings, material: Material) -> None:
-        # In a thread: looking up a host name in G3_TLS_HOST may take long.
-        sock = await _in_daemon_thread(_bind, settings.host, settings.port)
-        self.serving = True
-        try:
-            await self._serve(settings, material, sock)
-        finally:
-            self.serving = False
-            sock.close()
+    async def _watch(self) -> None:
+        """Until the service ends; raises when the port in use fails."""
+        while not self.http_ends():
+            self.current.check()
+            if time.monotonic() >= self.next_expiry_check:
+                self.next_expiry_check = time.monotonic() + EXPIRY_CHECK_S
+                _check_expiry(self.material.not_after)
+            await asyncio.wait({self.current.task}, timeout=0.1)
 
-    def _http_ends(self) -> bool:
-        return self.closing or bool(self.http_server is not None and self.http_server.should_exit)
-
-    async def _serve(self, settings: Settings, material: Material, sock: socket.socket) -> None:
-        import uvicorn  # noqa: PLC0415
-
-        # log_config=None: the HTTP server has set up logging, a second setup would drop the service's changes.
-        config = uvicorn.Config(self._tls_app, **{
-            **self.uvicorn_kwargs, "host": settings.host, "port": settings.port, "lifespan": "off", "log_config": None,
-            "interface": "asgi3",  # uvicorn does not recognise a bound method
-        })
-        config.load()
-        config.ssl = material.context
-        server = _uvicorn_server(config)
-
-        async def guarded() -> None:
+    async def change_port(self, port: Optional[int]) -> None:
+        """New port first, then save, then the old port takes nothing new. Raises PortError: all as before."""
+        async with self.changing:
+            old = self.settings
+            if old is None or self.task is None or self.task.done() or self.http_ends():
+                reason = tls_payload().get("error")
+                raise PortError(409, "https_off", f"HTTPS is not running{f' ({reason})' if reason else ''}. "
+                                "Its port can be changed when that is solved.")
+            target = old.default_port if port is None else port
+            if target == old.port and port is not None:
+                return
+            listener: Optional[_Listener] = None
             try:
-                await server.serve(sockets=[sock])
-            except SystemExit as exc:  # would end the process from inside a task
-                raise TlsError("listener_stopped", f"uvicorn gave up with exit code {exc.code}") from exc
+                if target != old.port:
+                    if self.material is None:  # nothing to serve with yet: _run opens the port once there is
+                        (await _in_daemon_thread(_bind, old.host, target)).close()
+                    else:
+                        listener = _Listener(self, old.host, target, self.material)
+                        await listener.open()
+                await _in_daemon_thread(_save_port, _port_file(old.directory), port)
+            except TlsError as exc:
+                _log(f"The HTTPS port stays {old.port}: {exc}")
+                raise PortError(409, "port_in_use", f"Port {target} cannot be opened, usually because another program "
+                                "uses it. Nothing was changed.") from exc
             except Exception as exc:  # noqa: BLE001
-                raise TlsError("listener_stopped", f"the HTTPS server failed: {type(exc).__name__}: {exc}") from exc
-
-        def listening() -> bool:
-            return sock.fileno() != -1 and all(listener.is_serving() for listener in server.servers)
-
-        serving = asyncio.create_task(guarded(), name="g3-tls-server")
-        idle_since: Optional[float] = None
-        announced = False
-        try:
-            while not serving.done():
-                if server.started and not announced:
-                    announced, self.fault = True, None
-                    _set_status(_payload(enabled=True, port=settings.port, material=material))
-                    host = f"[{settings.host}]" if ":" in settings.host else settings.host
-                    _log(f"HTTPS on https://{host}:{settings.port}, same API as the HTTP port. CA SHA-256 "
-                         f"{material.ca_sha256}, certificate SHA-256 {material.cert_sha256}, valid until "
-                         f"{material.not_after:%Y-%m-%d}.")
-                    self.ready.set()
-                if self._http_ends():
-                    server.should_exit = True
-                    server.force_exit = server.force_exit or bool(self.http_server and self.http_server.force_exit)
-                    idle_since = None if self.running else idle_since or time.monotonic()
-                    if idle_since is not None and time.monotonic() - idle_since > SHUTDOWN_GRACE_S:
-                        break  # only connections whose peer does not answer the TLS close are left
-                elif announced and not listening():  # requests that are running are still answered
-                    raise TlsError("listener_stopped", "the HTTPS port no longer accepts connections")
-                if time.monotonic() >= self.next_expiry_check:
-                    self.next_expiry_check = time.monotonic() + EXPIRY_CHECK_S
-                    _check_expiry(material.not_after)
-                await asyncio.wait({serving}, timeout=0.1 if announced else 0.01)
-            else:
-                await serving  # raise what ended it
-        finally:
-            serving.cancel()
-            for listener in getattr(server, "servers", ()):  # uvicorn leaves them open when it fails
-                listener.close()
+                if listener is not None:
+                    listener.retire()
+                _log(f"The HTTPS port stays {old.port}, port {target} could not be saved: {type(exc).__name__}: {exc}")
+                raise PortError(500, "not_saved", "The port could not be saved, so nothing was changed. The service log "
+                                "has the reason.") from exc
+            self.settings = replace(self.settings, port=target, saved_port=port)
+            if target == old.port:
+                return
+            _log(f"The HTTPS port was changed from {old.port} to {target}.")
+            before = self.current
+            if listener is not None:
+                self._use(listener)
+                self.changed.set()
+            if before is not None:
+                before.retire()
 
 
 def build_server(app: Any, *, service: str, host: str, port: int, tls_dir: Any, **uvicorn_kwargs: Any) -> Any:
     """The HTTP uvicorn.Server that also runs the HTTPS port. run_server() starts it; tests drive it directly."""
     import uvicorn  # noqa: PLC0415
 
-    both = _TwoPorts(app, service, host, port, tls_dir, uvicorn_kwargs)
+    global _http, _two_ports
+    _http = (host, port)
+    _two_ports = both = _TwoPorts(app, service, host, port, tls_dir, uvicorn_kwargs)
     server = uvicorn.Server(uvicorn.Config(both, host=host, port=port, **uvicorn_kwargs))
     both.http_server = server
     return server
@@ -772,6 +1030,8 @@ def run_server(app: Any, *, service: str, host: str, port: int, tls_dir: Any, **
     """Use instead of uvicorn.run(app, host=..., port=...). Blocks until the service ends."""
     import uvicorn  # noqa: PLC0415
 
+    global _http, _two_ports
+    _http, _two_ports = (host, port), None
     _set_status(_payload())
     try:
         enabled = tls_enabled()

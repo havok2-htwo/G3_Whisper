@@ -40,6 +40,7 @@ services:
     ports:
       - "7861:7861"
       # Optional HTTPS port of Whisper (same number inside and outside)
+      # Another HTTPS port chosen in the dashboard (Settings, Ports) has to be published here too.
       # - "17861:17861"
     env_file:
       - path: .env

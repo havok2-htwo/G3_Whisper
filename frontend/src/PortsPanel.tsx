@@ -1,0 +1,262 @@
+// G3 shared addresses and ports, GET/PUT /api/admin/ports (backend/g3_tls.py, schema 1). Copy verbatim to
+// frontend/src/PortsPanel.tsx in G3_EMBED, G3_RERANK, G3_WHISPER and G3_OmniVoice. Do not edit per repo.
+// <AddressesCard /> goes on the Dashboard tab, <PortsPanel /> on the Settings tab (#settings); mount each only while its
+// tab is shown. `request` is the repo's own admin request (session cookie, errors as Error with the server's sentence):
+//   (body, signal) => body ? PUT /api/admin/ports with body as JSON : GET /api/admin/ports
+// `onAuthError` returns true when it has dealt with a lost session; leave it out where the request does that itself.
+// Styles come from g3-base.css only. Imports only from react, ./Toasts and ./usePolling; React 18 and 19 types.
+import { useEffect, useRef, useState } from "react";
+import type { FormEvent, ReactNode } from "react";
+import { CopyButton, toast } from "./Toasts";
+import { useVisiblePolling } from "./usePolling";
+
+export type PortsState = {
+  http: { host: string | null; port: number | null };
+  https: {
+    enabled: boolean; // can be used now
+    port: number | null; // in use or, with an error, the one being tried; null: HTTPS is off
+    saved_port: number | null;
+    default_port: number | null;
+    error: string | null;
+  };
+};
+export type PortsRequest = (body?: { https_port: number | null }, signal?: AbortSignal) => Promise<PortsState>;
+type Props = { request: PortsRequest; onAuthError?: (error: unknown) => boolean };
+
+const POLL_MS = 15_000;
+const LOCAL = /^(localhost|.+\.localhost|127\..+|::1|169\.254\..+)$/i;
+const IPV4 = /^\d+(\.\d+){3}$/;
+const OFF_TEXT = <>HTTPS is switched off. To switch it on, set <code>G3_TLS_ENABLED=1</code> for the service and restart it (README, HTTPS access).</>;
+
+let jumpToPorts = false; // "Change port" was clicked: the Settings tab scrolls to the panel
+
+/** Names in the certificate (GET /v1/tls, no login needed); empty while HTTPS cannot be used. */
+async function readNames(signal: AbortSignal): Promise<string[]> {
+  try {
+    const body = (await (await fetch("/v1/tls", { cache: "no-store", signal })).json()) as { names?: unknown };
+    return Array.isArray(body.names) ? body.names.filter((name): name is string => typeof name === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+/** The address for other machines: the one of this page if the certificate has it, else the first one of the certificate. */
+function serverAddress(names: string[]): string {
+  const own = window.location.hostname.replace(/^\[|\]$/g, "");
+  const covered = names.some((name) => name === own || (name.startsWith("*.") && own.slice(own.indexOf(".")) === name.slice(1)));
+  if (covered && !LOCAL.test(own)) return own;
+  const usable = names.filter((name) => !LOCAL.test(name) && !name.startsWith("*"));
+  return usable.find((name) => IPV4.test(name)) ?? usable[0] ?? own;
+}
+
+const urlOf = (scheme: string, address: string, port: number) =>
+  `${scheme}://${address.includes(":") ? `[${address}]` : address}:${port}`;
+
+function usePorts({ request, onAuthError }: Props, enabled = true) {
+  const [ports, setPorts] = useState<PortsState | null>(null);
+  const [names, setNames] = useState<string[]>([]);
+  const [error, setError] = useState<string | null>(null);
+  useVisiblePolling(async (signal) => {
+    try {
+      const [next, nextNames] = await Promise.all([request(undefined, signal), readNames(signal)]);
+      if (signal.aborted) return;
+      setPorts(next);
+      setNames(nextNames);
+      setError(null);
+    } catch (failure) {
+      if (signal.aborted || onAuthError?.(failure)) return;
+      setError(failure instanceof Error && failure.message ? failure.message : "request failed");
+    }
+  }, POLL_MS, enabled);
+  return { ports, setPorts, address: serverAddress(names), error };
+}
+
+function LoadState({ ports, error }: { ports: PortsState | null; error: string | null }) {
+  if (error) return <div className="banner warn" role="status">Could not read the ports: {error}. Trying again.</div>;
+  return ports ? null : <div className="state"><span className="spinner" /> Loading…</div>;
+}
+
+function Value({ text, label }: { text: string | null; label: string }) {
+  if (text === null) return <td>—</td>;
+  return (
+    <td>
+      <div style={{ display: "flex", alignItems: "center", gap: "var(--sp-2)" }}>
+        <span className="mono" style={{ whiteSpace: "nowrap" }}>{text}</span>
+        <CopyButton text={text} label={label} />
+      </div>
+    </td>
+  );
+}
+
+export function AddressesCard(props: Props) {
+  const { ports, address, error } = usePorts(props);
+  const https = ports?.https;
+
+  const row = (name: string, note: string, scheme: string, port: number | null, state: ReactNode) => (
+    <tr>
+      <td><strong>{name}</strong><div className="hint">{note}</div></td>
+      <Value text={port === null ? null : address} label="Copy IP" />
+      <Value text={port === null ? null : String(port)} label="Copy port" />
+      <Value text={port === null ? null : urlOf(scheme, address, port)} label="Copy URL" />
+      <td>{state}</td>
+    </tr>
+  );
+
+  let httpsState = <span className="badge plain">Off</span>;
+  if (https?.enabled) httpsState = <span className="badge ok">On</span>;
+  else if (https?.error === "not_ready") httpsState = <span className="badge warn">Starting</span>;
+  else if (https?.error) httpsState = <span className="badge danger">Error</span>;
+
+  return (
+    <section className="panel" aria-labelledby="addresses-title">
+      <div className="panel-head">
+        <h2 id="addresses-title">Addresses</h2>
+        <a className="button-link secondary small-button" href="#settings" onClick={() => { jumpToPorts = true; }}>Change port</a>
+        <p className="hint">Enter these in other programs, for example Cineplan2 or Genesis3. Take HTTPS where the program can use it.</p>
+      </div>
+      <LoadState ports={ports} error={error} />
+      {ports && https ? (
+        <>
+          <div className="table-wrap">
+            <table>
+              <thead><tr><th>Access</th><th>IP</th><th>Port</th><th>URL</th><th>State</th></tr></thead>
+              <tbody>
+                {row("HTTPS", "encrypted", "https", https.enabled ? https.port : null, httpsState)}
+                {row("HTTP", "not encrypted", "http", ports.http.port, <span className="badge ok">On</span>)}
+              </tbody>
+            </table>
+          </div>
+          {!https.enabled && https.error ? (
+            <div className={`banner ${https.error === "not_ready" ? "warn" : "danger"}`} role="status">
+              HTTPS cannot be used now (code {https.error}). The panel HTTPS access on the API keys tab says what to do.
+            </div>
+          ) : null}
+          {!https.enabled && !https.error ? <p className="dim">{OFF_TEXT}</p> : null}
+          {LOCAL.test(address) ? <p className="hint">Open this page with the IP of the server to see the address for other machines.</p> : null}
+        </>
+      ) : null}
+    </section>
+  );
+}
+
+function portProblem(text: string, ports: PortsState): string | null {
+  const port = /^\d+$/.test(text) ? Number(text) : NaN;
+  if (!(port >= 1024 && port <= 65535)) return "A whole number from 1024 to 65535.";
+  return port === ports.http.port ? "This is the HTTP port." : null;
+}
+
+const systemPort = (port: number) => port >= 32768 && port <= 60999;
+const SYSTEM_PORT_TEXT = "The system hands out ports 32768 to 60999 to programs by itself, so this one may be taken after a restart.";
+
+export function PortsPanel(props: Props) {
+  const [moved, setMoved] = useState<{ from: number; to: number } | null>(null);
+  // Opened over the HTTPS port that has just closed: this page gets no more answers.
+  const cutOff = moved !== null && window.location.protocol === "https:" && window.location.port === String(moved.from);
+  const { ports, setPorts, address, error } = usePorts(props, !cutOff);
+  const [draft, setDraft] = useState<string | null>(null); // null: untouched
+  const [busy, setBusy] = useState(false);
+  const panel = useRef<HTMLElement>(null);
+
+  useEffect(() => {
+    if (jumpToPorts) panel.current?.scrollIntoView({ block: "center" });
+    jumpToPorts = false;
+  }, []);
+
+  const https = ports?.https;
+  const current = https?.port ?? null;
+  const text = draft ?? (current === null ? "" : String(current));
+  const problem = ports && draft !== null ? portProblem(text, ports) : null;
+
+  async function change(port: number | null) {
+    const target = port ?? https?.default_port ?? null;
+    if (current === null || target === null) return;
+    if (target !== current && !window.confirm(
+      `Change the HTTPS port from ${current} to ${target}?\n\n`
+      + `Programs that have port ${current} reach this service again only after you have entered ${target} there. `
+      + "Genesis3 may ask once more to confirm the fingerprint for the new address. The certificate stays the same.\n\n"
+      + "If the service runs in Docker or behind a firewall, open the new port there first."
+      + (systemPort(target) ? `\n\n${SYSTEM_PORT_TEXT}` : ""),
+    )) return;
+    setBusy(true);
+    try {
+      setPorts(await props.request({ https_port: port }));
+      setDraft(null);
+      if (target !== current) setMoved({ from: current, to: target });
+      toast.ok(target === current ? "The saved port was removed." : `The HTTPS port is now ${target}.`);
+    } catch (failure) {
+      if (props.onAuthError?.(failure)) return;
+      toast.error(failure instanceof Error && failure.message ? failure.message : "Could not change the port.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function submit(event: FormEvent) {
+    event.preventDefault();
+    if (draft !== null && !problem && Number(text) !== current) void change(Number(text));
+  }
+
+  const newUrl = moved ? urlOf("https", address, moved.to) : "";
+  return (
+    <section className="panel" aria-labelledby="ports-title" ref={panel}>
+      <div className="panel-head">
+        <h2 id="ports-title">Ports</h2>
+        <p className="hint">The HTTPS port can be changed while the service runs: no restart, no loading of models. Requests that are running are completed.</p>
+      </div>
+      {cutOff ? null : <LoadState ports={ports} error={error} />}
+
+      {moved ? (
+        <div className="banner info" role="status">
+          <span>
+            New HTTPS address: <strong className="mono">{newUrl}</strong>. Enter it in the programs that used port {moved.from}.
+            {cutOff ? " This page was opened over the old port, which is closed now." : ""}
+          </span>
+          <span className="button-row">
+            <CopyButton text={newUrl} label="Copy URL" />
+            {cutOff ? (
+              <a className="button-link small-button" href={`https://${window.location.hostname}:${moved.to}${window.location.pathname}${window.location.hash}`}>Open the new address</a>
+            ) : null}
+          </span>
+        </div>
+      ) : null}
+
+      {ports && https && !cutOff ? (
+        <>
+          {current === null ? (
+            <p className="dim">{https.error ? `HTTPS does not run (code ${https.error}). The panel HTTPS access on the API keys tab says what to do.` : OFF_TEXT}</p>
+          ) : (
+            <form onSubmit={submit} style={{ display: "grid", gap: "var(--sp-3)" }}>
+              {https.error ? (
+                <div className="banner warn" role="status">
+                  {https.error === "port_unavailable"
+                    ? `Port ${current} cannot be opened, usually because another program uses it. Choose another one here, or free it.`
+                    : `HTTPS cannot be used now (code ${https.error}). The panel HTTPS access on the API keys tab says what to do.`}
+                </div>
+              ) : null}
+              <label style={{ maxWidth: "16rem" }}>
+                <span>HTTPS port</span>
+                <input type="number" min={1024} max={65535} step={1} value={text} disabled={busy} aria-invalid={problem !== null}
+                  onChange={(event) => setDraft(event.target.value)} />
+                {problem ? <span className="field-error">{problem}</span> : null}
+              </label>
+              {!problem && systemPort(Number(text)) ? <p className="hint">{SYSTEM_PORT_TEXT}</p> : null}
+              <div className="button-row">
+                <button type="submit" disabled={busy || draft === null || problem !== null || Number(text) === current} aria-busy={busy}>
+                  {busy ? "Changing…" : "Change port"}
+                </button>
+                {https.saved_port !== null ? (
+                  <button type="button" className="secondary-button" disabled={busy} onClick={() => void change(null)}>
+                    Reset to default ({https.default_port})
+                  </button>
+                ) : null}
+              </div>
+            </form>
+          )}
+          <p className="hint">
+            HTTP port: <strong>{ports.http.port ?? "—"}</strong>. It cannot be changed here: that needs a restart of the service with its models, and this page runs on it.
+          </p>
+        </>
+      ) : null}
+    </section>
+  );
+}

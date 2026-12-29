@@ -1,5 +1,5 @@
 """The optional HTTPS port on the real G3_WHISPER app: both ports from one start of the app, the same API keys, uploads
-(v1 and v2) answered alike, admin login, the debug switch, and the start command. The ASR model is a stand-in: no GPU, no download."""
+(v1 and v2) answered alike, admin login, the debug switch, the ports, and the start command. The ASR model is a stand-in: no GPU, no download."""
 from __future__ import annotations
 
 import contextlib
@@ -40,6 +40,7 @@ from backend.genesis_whisper_server_globals import (
 
 MODEL = "openai/whisper-large-v3-turbo"
 V2_REQUEST = '{"schema_version": "2.0", "mode": "transcript"}'
+PORTS = "/api/admin/ports"
 WARMUPS = ("_warmup_local_asr", "_warmup_redimnet", "_warmup_lid", "_warmup_segmentation")
 
 
@@ -143,6 +144,7 @@ class BothPortsTests(unittest.TestCase):
             mock.patch.dict(os.environ, {"G3_TLS_ENABLED": "1", "G3_TLS_PORT": str(tls_port),
                                          "G3_TLS_NAMES": "whisper.example"}),
             mock.patch.object(g3_tls, "_status", g3_tls._payload()),
+            mock.patch.multiple(g3_tls, _http=(None, None), _two_ports=None),  # set by build_server
             mock.patch.object(auth, "_auth_store", cls.store),
             mock.patch.object(history, "_history_audio_store", history.HistoryDebugAudioStore(
                 transcription_history, history_lock, root / "debug-audio", visible_limit=25)),
@@ -342,6 +344,45 @@ class BothPortsTests(unittest.TestCase):
             self.assertEqual(client.put("/api/admin/debug", json={"on": False}).json()["on"], False)
             self.assertFalse(log.exists())
             self.assertNotIn("samples ", client.get("/api/admin/stats").text)
+
+    def test_ports_need_the_admin_and_no_other_site(self) -> None:
+        with self._client(self.urls[0]) as nobody, self._client(self.urls[1], self.key) as client:
+            for caller in (nobody, client):
+                self.assertEqual(caller.get(PORTS).status_code, 401)
+                self.assertEqual(caller.put(PORTS, json={"https_port": _free_port()}).status_code, 401)
+        with self._admin() as client:
+            for headers in ({"Origin": "http://evil.example"}, {"Sec-Fetch-Site": "cross-site"}):
+                refused = client.put(PORTS, json={"https_port": _free_port()}, headers=headers)
+                self.assertEqual(refused.status_code, 403)
+            self.assertEqual(client.get("/v1/tls").json(), self.info)
+        self.assertFalse((self.root / "logs" / "tls-port.json").exists())
+
+    def test_the_admin_changes_the_https_port_while_the_service_runs(self) -> None:
+        old, new, saved = self.info["port"], _free_port(), self.root / "logs" / "tls-port.json"
+        https = {"enabled": True, "port": old, "saved_port": None, "default_port": old, "error": None}
+        state = {"schema": 1, "http": {"host": "127.0.0.1", "port": self.http_port}, "https": https}
+        with self._admin() as client:
+            shown = client.get(PORTS)
+            self.assertEqual(shown.json(), state)
+            self.assertEqual(shown.headers["cache-control"], "no-store")
+            refused = client.put(PORTS, json={"https_port": self.http_port})
+            self.assertEqual((refused.status_code, refused.json()["code"]), (400, "invalid_port"))
+
+            answer = client.put(PORTS, json={"https_port": new}, headers={"Origin": self.urls[0]})
+            self.addCleanup(saved.unlink, missing_ok=True)
+            self.assertEqual(answer.status_code, 200, answer.text)
+            self.assertEqual(answer.json(), {**state, "https": {**https, "port": new, "saved_port": new}})
+            self.assertEqual(json.loads(saved.read_text(encoding="utf-8"))["https_port"], new)
+            with self._client(self.urls[1]) as closed, self.assertRaises(httpx.ConnectError):
+                closed.get("/v1/tls")
+            with self._client(f"https://127.0.0.1:{new}", self.key) as moved:  # same certificate
+                self.assertEqual(moved.get("/v1/tls").json(), {**self.info, "port": new})
+                files = {"file": ("a.wav", _wav(0.5), "audio/wav")}
+                self.assertEqual(moved.post("/transcribe/", files=files).status_code, 200)
+
+            self.assertEqual(client.put(PORTS, json={"https_port": None}).json(), state)
+        self.assertFalse(saved.exists())
+        self.assertEqual(self.starts, list(WARMUPS))  # no model was loaded again
 
     def test_an_unknown_ca_is_refused(self) -> None:
         with self.assertRaises(httpx.ConnectError):

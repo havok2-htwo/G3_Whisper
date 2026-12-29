@@ -146,7 +146,7 @@ Core backend files:
 - [backend/genesis_whisper_server_globals.py](x:/dev/G3_WHISPER/backend/genesis_whisper_server_globals.py)
   - central constants, model lists, runtime state
 - [backend/g3_tls.py](x:/dev/G3_WHISPER/backend/g3_tls.py)
-  - optional HTTPS port, its certificate and `GET /v1/tls` (shared G3 module)
+  - optional HTTPS port, its certificate, `GET /v1/tls` and `GET`/`PUT /api/admin/ports` (shared G3 module)
 
 ### Frontend
 
@@ -774,7 +774,7 @@ Off by default. With `G3_TLS_ENABLED=1` the server also listens on `https://<hos
 | Variable | Meaning |
 | --- | --- |
 | `G3_TLS_ENABLED` | `1` switches the HTTPS port on |
-| `G3_TLS_PORT` | HTTPS port (default `17861`, HTTP port + 10000) |
+| `G3_TLS_PORT` | HTTPS port (default `17861`, HTTP port + 10000); a port changed in the dashboard goes first |
 | `G3_TLS_HOST` | listen address (default as for HTTP, `0.0.0.0`) |
 | `G3_TLS_NAMES` | IPs and host names clients use, comma-separated, for a new certificate, e.g. `192.0.2.10,whisper.example`. Default: this machine's host name and primary IP. Set it when the machine has several networks and always in Docker. Anything that is neither an IP nor a host name is an error |
 | `G3_TLS_DIR` | directory of the generated files (default `logs/tls`), writable for the service; in Docker on a volume, else the log warns |
@@ -785,6 +785,8 @@ Set them in `.env` in the project root (the server reads it at the start) or as 
 - The first start creates a CA of its own and a server certificate for 5 years (`server.key`, `server.pem`, `ca.pem`). The CA's key is never written, so nobody can issue further certificates with it. Back up `logs/tls` like a password.
 - Later starts use the same files. They are never replaced or renewed on their own, also not when a file is missing or damaged (HTTPS stays off then), because clients remember the CA. For a new certificate (other names, new term) stop the server, delete the directory, start again, and make the clients trust the new one.
 - The end date is checked at the start and once a day: from 60 days before the end the log warns once a day. After the end `GET /v1/tls` shows `enabled: false` with `certificate_expired`. The port stays open, so clients report the expired certificate themselves, and a wrong clock on this machine cuts nobody off.
+- The admin dashboard shows IP, port and URL of both ports to copy under **Dashboard**, card **Addresses**.
+- The HTTPS port can be changed under **Settings**, panel **Ports** (`PUT /api/admin/ports`), without a restart and without loading models: the new port opens, the choice is saved in `logs/tls-port.json` (next to `G3_TLS_DIR`, as `<directory>-port.json`), then the old port closes. Requests that are running there, streams too, are completed. If the new port is in use or the file cannot be written, everything stays as it was. The certificate stays the same; programs need the new port, and Genesis3 may ask about the fingerprint again. "Reset to default" deletes the file. A damaged file is reported in the log and ignored. The HTTP port is only shown. Versions before this one ignore the file and use `G3_TLS_PORT` again.
 - To renew certificates without asking clients again, use an own certificate and keep its CA key outside the service.
 - Both ports open only after the warmup, like the HTTP port before.
 - The admin dashboard shows the state under **API keys**, panel **HTTPS access**: port, SHA-256 of the CA (in groups of four; copying gives the plain 64 digits, as Genesis3 expects them), names, creation and end date, and what to do when HTTPS does not run.
@@ -832,6 +834,8 @@ Important files:
     Recording")
 - `logs/tls/`
   - CA, certificate and private key of the optional HTTPS port, created when it is first switched on; never replaced on its own
+- `logs/tls-port.json`
+  - the HTTPS port chosen in the dashboard; missing while the default applies
 - `logs/debug-audio/`
   - temporary, byte-identical original uploads, retained only while debug recording and `debug_retain_history_audio` are
     both on
@@ -947,6 +951,8 @@ Active admin routes:
 - `GET /api/admin/queue`
 - `GET /api/admin/debug`
 - `PUT /api/admin/debug`
+- `GET /api/admin/ports`
+- `PUT /api/admin/ports`
 - `POST /api/admin/benchmark`
 
 Admin settings updates are partial merges: omitted fields retain their saved values, so
@@ -1278,7 +1284,8 @@ prints one hash per file.
   Loaded/Default, per-model overrides, apply bar) and the header helpers `servedStateBadge` / `servedModelsChip`;
   each repo maps its API into the component's types with a small adapter in repo code
 - `frontend/src/TlsPanel.tsx`: panel "HTTPS access" on the API keys tab
-- backend `g3_debug.py`, `g3_gpu.py`, `g3_load.py`, `g3_tls.py`
+- `frontend/src/PortsPanel.tsx`: card "Addresses" on the Dashboard tab and panel "Ports" on the Settings tab
+- backend `g3_debug.py`, `g3_gpu.py`, `g3_load.py`, `g3_tls.py` with `tests/test_g3_debug.py` and `tests/test_g3_tls.py`
 
 ## Known Quirks and Specifics
 

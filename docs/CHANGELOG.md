@@ -12,6 +12,12 @@ Dieses Dokument wird bewusst knapp gehalten und bei kuenftigen Arbeiten fortgesc
 
 ## Unreleased
 
+- **Adressen im Dashboard, HTTPS-Port im Betrieb aendern (29.12.):**
+  - **Neu:** Die Karte "Addresses" im Tab "Dashboard" zeigt IP, Port und URL des HTTPS- und des HTTP-Ports mit Kopierknoepfen, zum Eintragen in andere Programme.
+  - **Neu:** Das Panel "Ports" im Tab "Settings" aendert den HTTPS-Port (`GET`/`PUT /api/admin/ports`) ohne Neustart und ohne Modelle zu laden. Zuerst oeffnet der neue Port und die Wahl wird in `logs/tls-port.json` gespeichert, dann schliesst der alte; laufende Anfragen, auch lange Uploads, laufen dort zu Ende. Scheitert ein Schritt, bleibt alles, wie es war.
+  - Der gespeicherte Port geht vor `G3_TLS_PORT`, "Reset to default" nimmt ihn weg. Zertifikat und CA bleiben, `GET /v1/tls` meldet den neuen Port. Der HTTP-Port wird nur gezeigt.
+  - Gemeinsame Dateien wie in G3_EMBED: `backend/g3_tls.py`, `frontend/src/PortsPanel.tsx`, `frontend/src/TlsPanel.tsx`, `tests/test_g3_tls.py`. Tests der Einbindung: `tests/test_tls_route.py`.
+
 - **Transkripte werden nur noch bei eingeschaltetem Debug gespeichert (28.12.):**
   - **Verhaltensaenderung:** `logs/transcription_log.jsonl` entfaellt. Der erste Start mit Debug aus loescht die vorhandene Datei endgueltig; wer sie noch braucht, kopiert sie vorher.
   - Debug aus (Vorgabe): Kein Transkript, keine Absender-IP, kein Dateiname und keine Zugriffszeile landet auf der Platte oder in der Ausgabe des Dienstes. Fehler einer Anfrage nennen Typ und Codestelle statt des Fehlertextes. Verlauf, Batch- und Job-Liste halten Eintraege noch 5 Minuten nach ihrem Ende im Speicher, der Verlauf mit Zeichenzahl (`transcript_chars`) statt Text. Die Kennzahlen zaehlen seit dem Start statt ueber die letzten 100 Eintraege.
