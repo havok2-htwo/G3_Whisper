@@ -33,13 +33,19 @@ type Move = { from: number; to: number; address: string };
 let jumpToPorts = false; // "Change port" was clicked: the Settings tab scrolls to the panel
 let cutOff: Move | null = null; // this page was opened over the HTTPS port that has just closed: it gets no more answers
 
-/** Names in the certificate (GET /v1/tls, no login needed); empty while HTTPS cannot be used. */
-async function readNames(signal?: AbortSignal): Promise<string[]> {
+type Certificate = { names: string[]; ca: string | null }; // ca: SHA-256 of the CA, the fingerprint other programs ask for
+const NO_CERTIFICATE: Certificate = { names: [], ca: null };
+
+/** What GET /v1/tls says of the certificate (no login needed); nothing while HTTPS cannot be used. */
+async function readCertificate(signal?: AbortSignal): Promise<Certificate> {
   try {
-    const body = (await (await fetch("/v1/tls", { cache: "no-store", signal })).json()) as { names?: unknown };
-    return Array.isArray(body.names) ? body.names.filter((name): name is string => typeof name === "string") : [];
+    const body = (await (await fetch("/v1/tls", { cache: "no-store", signal })).json()) as { names?: unknown; ca_sha256?: unknown };
+    return {
+      names: Array.isArray(body.names) ? body.names.filter((name): name is string => typeof name === "string") : [],
+      ca: typeof body.ca_sha256 === "string" && /^[0-9a-f]{64}$/.test(body.ca_sha256) ? body.ca_sha256 : null,
+    };
   } catch {
-    return [];
+    return NO_CERTIFICATE;
   }
 }
 
@@ -57,21 +63,21 @@ const urlOf = (scheme: string, address: string, port: number) =>
 
 function usePorts({ request, onAuthError }: Props, enabled = true) {
   const [ports, setPorts] = useState<PortsState | null>(null);
-  const [names, setNames] = useState<string[]>([]);
+  const [certificate, setCertificate] = useState(NO_CERTIFICATE);
   const [error, setError] = useState<string | null>(null);
   useVisiblePolling(async (signal) => {
     try {
-      const [next, nextNames] = await Promise.all([request(undefined, signal), readNames(signal)]);
+      const [next, nextCertificate] = await Promise.all([request(undefined, signal), readCertificate(signal)]);
       if (signal.aborted) return;
       setPorts(next);
-      setNames(nextNames);
+      setCertificate(nextCertificate);
       setError(null);
     } catch (failure) {
       if (signal.aborted || onAuthError?.(failure)) return;
       setError(failure instanceof Error && failure.message ? failure.message : "request failed");
     }
   }, POLL_MS, enabled);
-  return { ports, setPorts, address: serverAddress(names), error };
+  return { ports, setPorts, address: serverAddress(certificate.names), ca: certificate.ca, error };
 }
 
 function MovedNote({ move }: { move: Move }) {
@@ -97,12 +103,12 @@ function LoadState({ ports, error }: { ports: PortsState | null; error: string |
   return ports ? null : <div className="state"><span className="spinner" /> Loading…</div>;
 }
 
-function Value({ text, label }: { text: string | null; label: string }) {
+function Value({ text, label, shown = text }: { text: string | null; label: string; shown?: string | null }) {
   if (text === null) return <td>—</td>;
   return (
     <td>
       <div style={{ display: "flex", alignItems: "center", gap: "var(--sp-2)" }}>
-        <span className="mono" style={{ whiteSpace: "nowrap" }}>{text}</span>
+        <span className="mono" style={{ whiteSpace: "nowrap" }} title={shown === text ? undefined : text}>{shown}</span>
         <CopyButton text={text} label={label} />
       </div>
     </td>
@@ -110,16 +116,17 @@ function Value({ text, label }: { text: string | null; label: string }) {
 }
 
 export function AddressesCard(props: Props) {
-  const { ports, address, error } = usePorts(props, cutOff === null);
+  const { ports, address, ca, error } = usePorts(props, cutOff === null);
   const https = ports?.https;
   const httpLocal = LOCAL.test(ports?.http.host ?? ""); // for example behind a proxy: no other machine reaches the HTTP port
 
-  const row = (name: string, note: string, scheme: string, port: number | null, state: ReactNode) => (
+  const row = (name: string, note: string, scheme: string, port: number | null, state: ReactNode, fingerprint: string | null = null) => (
     <tr>
       <td><strong>{name}</strong><div className="hint">{note}</div></td>
       <Value text={port === null ? null : address} label="Copy IP" />
       <Value text={port === null ? null : String(port)} label="Copy port" />
       <Value text={port === null ? null : urlOf(scheme, address, port)} label="Copy URL" />
+      <Value text={fingerprint} shown={fingerprint && `${fingerprint.slice(0, 8)}…`} label="Copy fingerprint" />
       <td>{state}</td>
     </tr>
   );
@@ -134,16 +141,16 @@ export function AddressesCard(props: Props) {
       <div className="panel-head">
         <h2 id="addresses-title">Addresses</h2>
         <a className="button-link secondary small-button" href="#settings" onClick={() => { jumpToPorts = true; }}>Change port</a>
-        <p className="hint">Enter these in other programs, for example Cineplan2 or Genesis3. Take HTTPS where the program can use it.</p>
+        <p className="hint">Enter these in other programs, for example Cineplan2 or Genesis3. Take HTTPS where the program can use it; the button copies all 64 digits of the fingerprint.</p>
       </div>
       {cutOff ? <MovedNote move={cutOff} /> : <LoadState ports={ports} error={error} />}
       {ports && https ? (
         <>
           <div className="table-wrap">
             <table>
-              <thead><tr><th>Access</th><th>IP</th><th>Port</th><th>URL</th><th>State</th></tr></thead>
+              <thead><tr><th>Access</th><th>IP</th><th>Port</th><th>URL</th><th>Fingerprint</th><th>State</th></tr></thead>
               <tbody>
-                {row("HTTPS", "encrypted", "https", https.enabled ? https.port : null, httpsState)}
+                {row("HTTPS", "encrypted", "https", https.enabled ? https.port : null, httpsState, https.enabled ? ca : null)}
                 {row("HTTP", "not encrypted", "http", httpLocal ? null : ports.http.port,
                   httpLocal ? <span className="badge plain">This machine only</span> : <span className="badge ok">On</span>)}
               </tbody>
@@ -214,7 +221,7 @@ export function PortsPanel(props: Props) {
         if (window.location.protocol === "https:" && (window.location.port || "443") === String(current)) {
           cutOff = move;
         } else {
-          const names = await readNames(); // there were none if HTTPS could not be used until now
+          const { names } = await readCertificate(); // there were none if HTTPS could not be used until now
           if (names.length) move.address = serverAddress(names);
         }
         setMoved(move);
