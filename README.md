@@ -785,11 +785,11 @@ Set them in `.env` in the project root (the server reads it at the start) or as 
 - The first start creates a CA of its own and a server certificate for 5 years (`server.key`, `server.pem`, `ca.pem`). The CA's key is never written, so nobody can issue further certificates with it. Back up `logs/tls` like a password.
 - Later starts use the same files. They are never replaced or renewed on their own, also not when a file is missing or damaged (HTTPS stays off then), because clients remember the CA. For a new certificate (other names, new term) stop the server, delete the directory, start again, and make the clients trust the new one.
 - The end date is checked at the start and once a day: from 60 days before the end the log warns once a day. After the end `GET /v1/tls` shows `enabled: false` with `certificate_expired`. The port stays open, so clients report the expired certificate themselves, and a wrong clock on this machine cuts nobody off.
-- The admin dashboard shows IP, port and URL of both ports to copy under **Dashboard**, card **Addresses**.
+- The admin dashboard shows IP, port and URL of both ports and the fingerprint of the CA to copy under **Dashboard**, card **Addresses** (the same place in every G3 service).
 - The HTTPS port can be changed under **Settings**, panel **Ports** (`PUT /api/admin/ports`), without a restart and without loading models: the new port opens, the choice is saved in `logs/tls-port.json` (next to `G3_TLS_DIR`, as `<directory>-port.json`), then the old port closes. Requests that are running there, streams too, are completed. If the new port is in use or the file cannot be written, everything stays as it was. The certificate stays the same; programs need the new port, and Genesis3 may ask about the fingerprint again. "Reset to default" deletes the file. A damaged file is reported in the log and ignored. The HTTP port is only shown. Versions before this one ignore the file and use `G3_TLS_PORT` again.
 - To renew certificates without asking clients again, use an own certificate and keep its CA key outside the service.
 - Both ports open only after the warmup, like the HTTP port before.
-- The admin dashboard shows the state under **API keys**, panel **HTTPS access**: port, SHA-256 of the CA (in groups of four; copying gives the plain 64 digits, as Genesis3 expects them), names, creation and end date, and what to do when HTTPS does not run.
+- The admin dashboard shows the state under **Settings**, panel **HTTPS access**, right above **Ports**: port, SHA-256 of the CA (in groups of four; copying gives the plain 64 digits, as Genesis3 expects them), names, creation and end date, and what to do when HTTPS does not run.
 - Clients get port, fingerprints and CA from `GET /v1/tls` (see [docs/API_DOCUMENTATION.md](x:/dev/G3_WHISPER/docs/API_DOCUMENTATION.md)). The log line `[G3_TLS] HTTPS on ...` shows the CA's SHA-256 too: compare it once, the answer over plain HTTP could be forged on the way.
 - When HTTPS cannot start (port in use, unreadable certificate, mistyped setting), the HTTP port still runs. The log says `[G3_TLS] ERROR: HTTPS is NOT available`, and `GET /v1/tls` shows `enabled: false` with an `error` code. Clients that have used HTTPS before must report that and not fall back to HTTP on their own.
 - After `port_unavailable`, `listener_stopped`, `certificate_error` and `internal_error` the server tries HTTPS again about every 30 s, without a restart and without ever creating a certificate or CA on the way: it uses the certificate it has loaded, or the files once they are restored. The log shows the fault and the recovery, not every attempt. `config_error` and `cryptography_missing` need a restart.
@@ -1283,7 +1283,7 @@ prints one hash per file.
 - `frontend/src/ServedModelsPanel.tsx` + `frontend/src/served-models.css`: the Models page core (download, delete,
   Loaded/Default, per-model overrides, apply bar) and the header helpers `servedStateBadge` / `servedModelsChip`;
   each repo maps its API into the component's types with a small adapter in repo code
-- `frontend/src/TlsPanel.tsx`: panel "HTTPS access" on the API keys tab
+- `frontend/src/TlsPanel.tsx`: panel "HTTPS access" on the Settings tab
 - `frontend/src/PortsPanel.tsx`: card "Addresses" on the Dashboard tab and panel "Ports" on the Settings tab
 - backend `g3_debug.py`, `g3_gpu.py`, `g3_load.py`, `g3_tls.py` with `tests/test_g3_debug.py` and `tests/test_g3_tls.py`
 

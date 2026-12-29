@@ -2452,6 +2452,7 @@ export default function App() {
           </form>
         )}
 
+        {tab === "settings" && <TlsPanel />}
         {tab === "settings" && <PortsPanel request={portsRequest} onAuthError={(error) => handleApiError(error, "", true)} />}
         {tab === "settings" && <DebugPanel state={debug} busy={debugBusy} onSwitch={(on, hours) => void handleSwitchDebug(on, hours)} />}
 
@@ -2680,7 +2681,6 @@ export default function App() {
             onChanged={() => void refreshApiKeys()}
           />
         )}
-        {tab === "api-keys" && <TlsPanel />}
 
         {/* ------------------------------------------------------------------------------ Account */}
         {tab === "account" && (

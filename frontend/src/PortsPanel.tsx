@@ -1,7 +1,7 @@
 // G3 shared addresses and ports, GET/PUT /api/admin/ports (backend/g3_tls.py, schema 1). Copy verbatim to
 // frontend/src/PortsPanel.tsx in G3_EMBED, G3_RERANK, G3_WHISPER and G3_OmniVoice. Do not edit per repo.
-// <AddressesCard /> goes on the Dashboard tab, <PortsPanel /> on the Settings tab (#settings); mount each only while its
-// tab is shown. `request` is the repo's own admin request (session cookie, errors as Error with the server's sentence):
+// Same places in every G3 service: <AddressesCard /> on the first page right below the status tiles, <PortsPanel /> on the
+// Settings tab (#settings) right below <TlsPanel />; mount each only while its tab is shown. `request` is the repo's own admin request (session cookie, errors as Error with the server's sentence):
 //   (body, signal) => body ? PUT /api/admin/ports with body as JSON : GET /api/admin/ports
 // `onAuthError` returns true when it has dealt with a lost session; leave it out where the request does that itself.
 // Styles come from g3-base.css only. Imports only from react, ./Toasts and ./usePolling; React 18 and 19 types.
@@ -158,7 +158,7 @@ export function AddressesCard(props: Props) {
           </div>
           {!https.enabled && https.error ? (
             <div className={`banner ${https.error === "not_ready" ? "warn" : "danger"}`} role="status">
-              HTTPS cannot be used now (code {https.error}). The panel HTTPS access on the API keys tab says what to do.
+              HTTPS cannot be used now (code {https.error}). The panel HTTPS access on the Settings tab says what to do.
             </div>
           ) : null}
           {!https.enabled && !https.error ? <p className="dim">{OFF_TEXT}</p> : null}
@@ -258,14 +258,14 @@ export function PortsPanel(props: Props) {
       {ports && https && !cutOff ? (
         <>
           {current === null ? (
-            <p className="dim">{https.error ? `HTTPS does not run (code ${https.error}). The panel HTTPS access on the API keys tab says what to do.` : OFF_TEXT}</p>
+            <p className="dim">{https.error ? `HTTPS does not run (code ${https.error}). The panel HTTPS access above says what to do.` : OFF_TEXT}</p>
           ) : (
             <form onSubmit={submit} style={{ display: "grid", gap: "var(--sp-3)" }}>
               {https.error ? (
                 <div className="banner warn" role="status">
                   {https.error === "port_unavailable"
                     ? `Port ${current} cannot be opened, usually because another program uses it. Choose another one here, or free it.`
-                    : `HTTPS cannot be used now (code ${https.error}). The panel HTTPS access on the API keys tab says what to do.`}
+                    : `HTTPS cannot be used now (code ${https.error}). The panel HTTPS access above says what to do.`}
                 </div>
               ) : null}
               <label style={{ maxWidth: "16rem" }}>
