@@ -15,7 +15,8 @@ Dieses Dokument wird bewusst knapp gehalten und bei kuenftigen Arbeiten fortgesc
 - **Adressen im Dashboard, HTTPS-Port im Betrieb aendern (29.12.):**
   - **Neu:** Die Karte "Addresses" im Tab "Dashboard" zeigt IP, Port und URL des HTTPS- und des HTTP-Ports mit Kopierknoepfen, zum Eintragen in andere Programme.
   - **Neu:** Das Panel "Ports" im Tab "Settings" aendert den HTTPS-Port (`GET`/`PUT /api/admin/ports`) ohne Neustart und ohne Modelle zu laden. Zuerst oeffnet der neue Port und die Wahl wird in `logs/tls-port.json` gespeichert, dann schliesst der alte; laufende Anfragen, auch lange Uploads, laufen dort zu Ende. Scheitert ein Schritt, bleibt alles, wie es war.
-  - Der gespeicherte Port geht vor `G3_TLS_PORT`, "Reset to default" nimmt ihn weg. Zertifikat und CA bleiben, `GET /v1/tls` meldet den neuen Port. Der HTTP-Port wird nur gezeigt.
+  - Der gespeicherte Port geht vor `G3_TLS_PORT`, "Reset to default" nimmt ihn weg. Zertifikat und CA bleiben, `GET /v1/tls` meldet den neuen Port. Der HTTP-Port wird nur gezeigt. Eine Seite, die ueber den alten HTTPS-Port offen ist, verlinkt die neue Adresse.
+  - Windows: HTTPS nimmt keinen Port mehr, den ein anderes Programm nur auf 127.0.0.1 belegt (`port_unavailable`, beim Aendern 409 `port_in_use`). Programme auf demselben Rechner haetten sonst das andere erreicht.
   - Gemeinsame Dateien wie in G3_EMBED: `backend/g3_tls.py`, `frontend/src/PortsPanel.tsx`, `frontend/src/TlsPanel.tsx`, `tests/test_g3_tls.py`. Tests der Einbindung: `tests/test_tls_route.py`.
 
 - **Transkripte werden nur noch bei eingeschaltetem Debug gespeichert (28.12.):**

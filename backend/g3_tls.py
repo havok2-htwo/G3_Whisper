@@ -702,11 +702,29 @@ def prepare(settings: Settings) -> Material:
 # ---------------------------------------------------------------- the two servers
 
 
+def _exclusive_windows(family: int, host: str, port: int) -> socket.socket:
+    """Otherwise Windows lets 0.0.0.0 have a port that another program holds on 127.0.0.1, and that one gets the clients."""
+    sock = socket.socket(family, socket.SOCK_STREAM)
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        if family == socket.AF_INET6:
+            sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)  # as create_server does
+        sock.bind((host, port))
+        sock.listen(2048)
+    except BaseException:
+        sock.close()
+        raise
+    return sock
+
+
 def _bind(host: str, port: int) -> socket.socket:
     """Bound here and not by uvicorn, which would end the whole process when the port is in use."""
     try:
         family = socket.AF_INET6 if ":" in host else socket.AF_INET
-        sock = socket.create_server((host, port), family=family, backlog=2048)
+        if os.name == "nt":
+            sock = _exclusive_windows(family, host, port)
+        else:
+            sock = socket.create_server((host, port), family=family, backlog=2048)
     except OSError as exc:
         raise TlsError("port_unavailable", f"cannot listen on {host}:{port}: {exc}") from exc
     sock.setblocking(False)

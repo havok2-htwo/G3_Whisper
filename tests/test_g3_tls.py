@@ -897,7 +897,7 @@ def test_ports_are_shown_to_admins_only(start):
 def test_change_while_a_stream_is_running(start, tmp_path, capfd):
     service = start()
     before, files, new = service.info(), contents(tmp_path / "tls"), free_port()
-    with service.client() as client, client.stream("GET", "/stream?count=15&pause=0.2") as response:
+    with service.client() as client, client.stream("GET", "/stream?count=40&pause=0.2") as response:
         parts = response.iter_text()
         text = next(parts)
         answer = change(service, new)
@@ -911,7 +911,7 @@ def test_change_while_a_stream_is_running(start, tmp_path, capfd):
         until(lambda: not is_open(service.tls_port), 2)
         assert "stream complete" not in service.app.state.events  # all that happened next to the running stream
         text += "".join(parts)
-    assert text.splitlines() == [f"part {index}" for index in range(15)]
+    assert text.splitlines() == [f"part {index}" for index in range(40)]
     assert saved(tmp_path) == {"schema": 1, "https_port": new} and contents(tmp_path / "tls") == files
     assert sorted(path.name for path in tmp_path.glob("tls*")) == ["tls", "tls-port.json"]
     assert service.stop() < g3_tls.SHUTDOWN_GRACE_S + 3
@@ -1001,6 +1001,12 @@ def test_port_in_use_changes_nothing(start, tmp_path):
     assert change(service, port).status_code == 200  # free now
 
 
+def test_port_that_another_program_has_on_this_machine_only():
+    with socket.create_server(("127.0.0.1", 0)) as taken, pytest.raises(g3_tls.TlsError) as caught:
+        g3_tls._bind("0.0.0.0", taken.getsockname()[1]).close()
+    assert caught.value.code == "port_unavailable"
+
+
 @pytest.mark.parametrize("earlier", [False, True])
 def test_port_that_cannot_be_saved_changes_nothing(start, tmp_path, monkeypatch, capfd, earlier):
     service = start()
@@ -1081,7 +1087,7 @@ def test_saved_port_after_a_restart_and_back_to_the_default(start, tmp_path):
 
 
 @pytest.mark.parametrize("text", ["", "{", "[]", "null", '{"https_port": "x"}', '{"https_port": 80}', "{}", "\xff",
-                                  "[" * 100_000, None])
+                                  pytest.param("[" * 100_000, id="deeply nested"), None])
 def test_damaged_file_means_the_default_port(start, tmp_path, capfd, text):
     file = tmp_path / "tls-port.json"
     file.mkdir() if text is None else file.write_bytes(text.encode("latin-1"))
