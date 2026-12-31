@@ -12,6 +12,14 @@ Dieses Dokument wird bewusst knapp gehalten und bei kuenftigen Arbeiten fortgesc
 
 ## Unreleased
 
+- **Sprechertrennung verliert keine Zahlen und keine kyrillischen Woerter mehr (31.12.):**
+  - **Fix:** Im Modus `diarization` fehlte jedes Wort ohne lateinische Buchstaben: "Das Angebot liegt bei 4.500 Euro" wurde zu "Das Angebot liegt bei Euro", eine ukrainische oder russische Aufnahme kam ganz ohne Text zurueck. Der Wortaligner MMS_FA kennt nur a-z, und was er nicht messen konnte, fiel weg.
+  - Kyrillische und griechische Woerter werden fuer die Ausrichtung in lateinische Buchstaben umgeschrieben und bekommen gemessene Zeiten, auch bei den Live-Sprechern (`speaker_turns`). Akzente zaehlen jetzt als ihr Grundbuchstabe ("été" wurde als "t" ausgerichtet).
+  - Zahlen, Zeichen ("%", "€") und andere Schriften bleiben im Text und bekommen eine geschaetzte Zeit: direkt nach dem Wort davor, nach einem Satzende direkt vor dem naechsten.
+  - Scheitert die Ausrichtung eines ~25-s-Stuecks, bleibt sein Text jetzt stehen, ueber das Stueck verteilt; vorher ging er verloren.
+  - "am 21. November" beendet keinen Satz mehr. `result.chunking` nennt neben `words_aligned` auch `words_estimated`.
+  - Tests: `tests/test_wxc_word_times.py`, `tests/test_speaker_turns_api.py`.
+
 - **Adressen im Dashboard, HTTPS-Port im Betrieb aendern (29.12.):**
   - **Neu:** Die Karte "Addresses" im Tab "Dashboard" zeigt IP, Port und URL des HTTPS- und des HTTP-Ports und den Fingerabdruck der CA mit Kopierknoepfen, zum Eintragen in andere Programme.
   - Das Panel "HTTPS access" steht jetzt im Tab "Settings" direkt ueber "Ports" (vorher Tab "API keys"), an derselben Stelle wie in den anderen G3-Diensten.

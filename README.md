@@ -348,7 +348,8 @@ therefore transcribe-first:
    no word is ever clipped at a chunk edge.
 3. The active ASR model transcribes those large chunks through the normal batch queue.
 4. torchaudio `MMS_FA` (lazy-loaded, FP16 on CUDA ~0.6GB, German-capable) aligns every word to
-   absolute timestamps; pad overlaps are deduplicated by gap-midpoint ownership.
+   absolute timestamps; pad overlaps are deduplicated by gap-midpoint ownership. Cyrillic and
+   Greek are romanized for it; numbers and signs get a time next to their neighbour word.
    FP16 was checked against FP32 on the 10-minute reference meeting: identical words,
    order, speaker assignment and sentences, mean deviation 0.06 ms, max 20 ms (one frame).
 5. Words are assigned to speakers against the PR1-gated diarization skeleton
@@ -552,8 +553,8 @@ cut to its middle 15 s; windows are sorted by length and batched by 16.
   own detection); a v2 response then carries `LANGUAGE_DETECTION_UNAVAILABLE` (v1 only logs it).
 - With `cohere_language_detection` off, 2.0 still decodes `auto` with its own detection; results report `auto`,
   nothing is labelled and long files are not cut at language changes.
-- Known limitation: the diarization text cleanup drops CJK/kana/Hangul and WXC alignment keeps only Latin-letter words,
-  so `zh`/`ja`/`ko`/`ar`/`el` diarization text is lossy.
+- Known limitation: the diarization text cleanup drops CJK/kana/Hangul, so `zh`/`ja`/`ko` diarization text is lossy.
+  Arabic keeps its text, but its word times are spread over the ~25s chunk, so speaker changes are only approximate.
 
 Voice embedding is not an admin-selectable ASR model. Every public embedding path uses
 the fixed ReDimNet2-B6 LM checkpoint described above; it is downloaded lazily into the

@@ -328,14 +328,14 @@ def _section_silero(samples: np.ndarray) -> Optional[np.ndarray]:
 
 
 def section_words(text: str, aligned: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
-    """Every word of ``text`` with a time: the forced-alignment times where MMS_FA had them, else the time of the
-    previous aligned word (the next one before the first). MMS_FA only aligns words with latin letters, so numbers
-    and symbols ("21.", "%") would otherwise vanish from the turn texts. [] when nothing was aligned."""
+    """Every word of ``text`` with a time: its own from ``align_chunk_slice``, else (a dash, "...") the time of the
+    previous word, or of the next one before the first. [] when not one time was measured, so a failed alignment
+    is reported instead of giving the turns words by guess."""
 
     from .genesis_whisper_server_turn_gate import clean_segment_text
 
     tokens = clean_segment_text(text).split()
-    if not aligned or not tokens:
+    if not tokens or all(word.get("estimated") for word in aligned):
         return []
     timed: List[Optional[tuple[float, float]]] = []
     j = 0

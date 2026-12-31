@@ -1127,7 +1127,8 @@ async def _wxc_transcribe_segments(
             if chunk_languages
             else {}
         ),
-        "words_aligned": len(words),
+        "words_aligned": sum(1 for word in words if not word.get("estimated")),
+        "words_estimated": sum(1 for word in words if word.get("estimated")),
         "verification": verification,
     }
     return transcript_segments, timings, diagnostics, served_model_id(results, processing_key[0])

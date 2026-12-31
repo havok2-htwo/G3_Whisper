@@ -21,6 +21,7 @@ import os
 import re
 import sys
 import threading
+import unicodedata
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -540,18 +541,45 @@ def _load_mms(*, allow_download: bool = True):
         return _mms_components
 
 
-_WORD_KEEP_RE = re.compile(r"[a-z]")
+# MMS_FA was trained on romanized text and only knows a-z. Cyrillic and Greek are spelled with these letters, so
+# their words get measured times like any other.
+_ROMAN = str.maketrans({
+    "ß": "ss", "æ": "ae", "œ": "oe", "ø": "o", "ł": "l", "đ": "d", "ð": "d", "þ": "th", "ı": "i",
+    "а": "a", "б": "b", "в": "v", "г": "g", "ґ": "g", "д": "d", "е": "e", "є": "ye", "ж": "zh", "з": "z", "и": "i",
+    "і": "i", "к": "k", "л": "l", "м": "m", "н": "n", "о": "o", "п": "p", "р": "r", "с": "s", "т": "t", "у": "u",
+    "ф": "f", "х": "kh", "ц": "ts", "ч": "ch", "ш": "sh", "щ": "shch", "ы": "y", "э": "e", "ю": "yu", "я": "ya",
+    "ђ": "dj", "ј": "j", "љ": "lj", "њ": "nj", "ћ": "c", "џ": "dz",
+    "α": "a", "β": "v", "γ": "g", "δ": "d", "ε": "e", "ζ": "z", "η": "i", "θ": "th", "ι": "i", "κ": "k", "λ": "l",
+    "μ": "m", "ν": "n", "ξ": "x", "ο": "o", "π": "p", "ρ": "r", "σ": "s", "ς": "s", "τ": "t", "υ": "y", "φ": "f",
+    "χ": "ch", "ψ": "ps", "ω": "o",
+})
 
 
 def _normalize_word(word: str) -> str:
-    lowered = (
-        word.lower()
-        .replace("ä", "a")
-        .replace("ö", "o")
-        .replace("ü", "u")
-        .replace("ß", "ss")
-    )
-    return re.sub(r"[^a-z]", "", lowered)
+    """The word in the letters MMS_FA knows, without accents ("für" -> "fur", "їжак" -> "izhak"); "" when none is left."""
+
+    return re.sub(r"[^a-z]", "", unicodedata.normalize("NFD", word).lower().translate(_ROMAN))
+
+
+def _is_spoken(token: str) -> bool:
+    """Someone says this token: a letter, a digit or a sign with a name ("%", "€", "+"), not a dash or an ellipsis."""
+
+    return any(char.isalnum() or char in "%‰&§@#°№" or unicodedata.category(char) in ("Sc", "Sm") for char in token)
+
+
+def _spoken_seconds(token: str) -> float:
+    """Rough speaking time of a token MMS_FA cannot measure: a digit takes a word ("4.500"), a letter a sound."""
+
+    return max(0.3, sum(0.3 if char.isdigit() else 0.08 for char in token if char.isalnum()))
+
+
+_SENTENCE_END_RE = re.compile(r"[.!?]$")
+# "am 21. November", "der 3. Punkt": a short number with a dot counts, it does not end the sentence.
+_ORDINAL_RE = re.compile(r"^\W*\d{1,2}\.$")
+
+
+def _ends_sentence(token: str) -> bool:
+    return _SENTENCE_END_RE.search(token) is not None and _ORDINAL_RE.match(token) is None
 
 
 def alignment_bounds(chunks: Sequence[tuple[float, float]]) -> list[float]:
@@ -579,6 +607,68 @@ def align_chunk_words(
     return align_chunk_slice(list(range(len(chunks))), audio, chunks, texts, alignment_bounds(chunks))
 
 
+def _chunk_words(
+    tokens: Sequence[str],
+    times: Sequence[tuple[float, float] | None],
+    chunk: tuple[float, float],
+    bounds: tuple[float, float],
+) -> list[dict[str, Any]]:
+    """The tokens of one chunk with their times, without those a neighbouring chunk owns.
+
+    ``times`` are the measured ones, None where MMS_FA has none: numbers, signs, other scripts, a failed alignment.
+    Such tokens stay in the text with a time from their surroundings and carry ``estimated``: right after the word
+    before them, right before the next word when a sentence ended in between, spread over the chunk without either.
+    """
+
+    def owned(span: tuple[float, float]) -> bool:
+        return bounds[0] < (span[0] + span[1]) / 2.0 <= bounds[1]
+
+    words: list[dict[str, Any]] = []
+    first = 0
+    while first < len(tokens):
+        measured = times[first]
+        if measured is not None:
+            if owned(measured):
+                words.append({"t0": measured[0], "t1": measured[1], "word": tokens[first]})
+            first += 1
+            continue
+
+        last = first
+        while last < len(tokens) and times[last] is None:
+            last += 1
+        run = tokens[first:last]
+        before = times[first - 1] if first else None
+        after = times[last] if last < len(tokens) else None
+        left = before[1] if before else min(chunk[0], after[0] if after else chunk[0])
+        right = max(left, after[0] if after else chunk[1])
+
+        # The word the run belongs to; it also decides which chunk owns the run.
+        neighbour = None
+        if before and not _ends_sentence(tokens[first - 1]):
+            neighbour = before
+        elif after and not _ends_sentence(run[-1]):
+            neighbour = after
+
+        seconds = [_spoken_seconds(token) for token in run]
+        need, room = sum(seconds), right - left
+        scale = 1.0
+        if need > room or not (before or after):
+            scale, start = room / need, left
+        elif neighbour:
+            start = left if neighbour is before else right - need
+        elif before and after:
+            start = left + (room - need) / 2.0
+        else:  # a sentence of its own at the edge of the chunk, where the speech begins or ends
+            start = left if after else right - need
+        for token, length in zip(run, seconds):
+            span = (start, start + length * scale)
+            if owned(span) or (neighbour is not None and owned(neighbour)):
+                words.append({"t0": span[0], "t1": span[1], "word": token, "estimated": True})
+            start = span[1]
+        first = last
+    return words
+
+
 def align_chunk_slice(
     indices: Sequence[int],
     audio: np.ndarray,
@@ -587,7 +677,8 @@ def align_chunk_slice(
     bounds: Sequence[float],
     allow_download: bool = True,
 ) -> list[dict[str, Any]]:
-    """Align only the chunks in ``indices``; the GPU unit of the sliced driver.
+    """Align only the chunks in ``indices``; the GPU unit of the sliced driver. Every spoken token of the texts comes
+    back as a word; the ones MMS_FA cannot measure are marked ``estimated`` (see ``_chunk_words``).
 
     ``allow_download`` False (the live speaker_turns path) raises instead of
     fetching a missing MMS_FA checkpoint under the GPU lock.
@@ -608,31 +699,30 @@ def align_chunk_slice(
 
         for index in indices:
             (a, b), text = chunks[index], texts[index]
-            cleaned = clean_segment_text(text)
-            pairs = [(w, _normalize_word(w)) for w in cleaned.split()]
-            pairs = [(orig, norm) for orig, norm in pairs if norm and _WORD_KEEP_RE.search(norm)]
-            if not pairs:
-                continue
-            pa = max(0.0, a - CHUNK_PAD_S)
-            pb = min(total_s, b + CHUNK_PAD_S)
-            clip = torch.from_numpy(
-                np.ascontiguousarray(audio[int(pa * SAMPLE_RATE) : int(pb * SAMPLE_RATE)])
-            ).unsqueeze(0).to(device=device, dtype=dtype)
-            with torch.inference_mode():
-                emission, _ = model(clip)
-                emission = emission.float()
-            try:
-                spans = aligner(emission[0], tokenizer([norm for _, norm in pairs]))
-            except Exception as exc:  # alignment must never kill the request
-                print(f"[WARNUNG-WXC] Alignment von Chunk {index} fehlgeschlagen: {describe_error(exc)}", file=sys.stderr)
-                continue
-            ratio = clip.size(1) / emission.size(1)
-            for (orig, _), span in zip(pairs, spans):
-                t0 = pa + span[0].start * ratio / SAMPLE_RATE
-                t1 = pa + span[-1].end * ratio / SAMPLE_RATE
-                mid = (t0 + t1) / 2.0
-                if bounds[index] < mid <= bounds[index + 1]:
-                    words.append({"t0": t0, "t1": t1, "word": orig})
+            tokens = [token for token in clean_segment_text(text).split() if _is_spoken(token)]
+            times: list[tuple[float, float] | None] = [None] * len(tokens)
+            letters = {position: norm for position, norm in enumerate(map(_normalize_word, tokens)) if norm}
+            if letters:
+                pa = max(0.0, a - CHUNK_PAD_S)
+                pb = min(total_s, b + CHUNK_PAD_S)
+                clip = torch.from_numpy(
+                    np.ascontiguousarray(audio[int(pa * SAMPLE_RATE) : int(pb * SAMPLE_RATE)])
+                ).unsqueeze(0).to(device=device, dtype=dtype)
+                with torch.inference_mode():
+                    emission, _ = model(clip)
+                    emission = emission.float()
+                ratio = clip.size(1) / emission.size(1)
+                try:
+                    spans = aligner(emission[0], tokenizer(list(letters.values())))
+                except Exception as exc:  # alignment must never kill the request
+                    print(f"[WARNUNG-WXC] Alignment von Chunk {index} fehlgeschlagen: {describe_error(exc)}", file=sys.stderr)
+                    spans = []
+                for position, span in zip(letters, spans):
+                    times[position] = (
+                        pa + span[0].start * ratio / SAMPLE_RATE,
+                        pa + span[-1].end * ratio / SAMPLE_RATE,
+                    )
+            words.extend(_chunk_words(tokens, times, (a, b), (bounds[index], bounds[index + 1])))
     return words
 
 
@@ -667,9 +757,6 @@ def assign_words_to_turns(
         word["speaker"] = speaker or "UNKNOWN"
 
 
-_SENTENCE_END_RE = re.compile(r"[.!?]$")
-
-
 def words_to_sentences(
     words: Sequence[Mapping[str, Any]],
     overlaps: Sequence[Mapping[str, Any]],
@@ -701,7 +788,7 @@ def words_to_sentences(
         else:
             current["t1"] = word["t1"]
             current["text"] += " " + word["word"]
-        if _SENTENCE_END_RE.search(word["word"]):
+        if _ends_sentence(word["word"]):
             sentences.append(current)
             current = None
     if current is not None:

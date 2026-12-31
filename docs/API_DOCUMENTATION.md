@@ -205,11 +205,14 @@ Response fields (all additive):
 - `timings_ms.language_detection` when detection ran;
   `result.chunking.superchunk_languages` (chunks per language) on the WXC path.
 
-Known limitations: the turn gate's text cleanup removes CJK, kana and Hangul,
-and WXC word alignment keeps only words with Latin letters, so `zh`/`ja`/`ko`
-and `ar`/`el` diarization text is lossy even when the language is detected
-correctly (`transcript` modes are not affected). `known_speakers[].language` is
-not accepted yet; a client-side language hint per profile is a possible follow-up.
+Known limitations: the turn gate's text cleanup removes CJK, kana and Hangul, so
+`zh`/`ja`/`ko` diarization text is lossy even when the language is detected
+correctly (`transcript` modes are not affected). WXC measures word times for
+words in Latin, Cyrillic and Greek letters; numbers and signs get a time next to
+their neighbours, and text without any measurable word (Arabic) is spread over
+its ~25 s chunk, so its speaker changes are only approximate.
+`known_speakers[].language` is not accepted yet; a client-side language hint per
+profile is a possible follow-up.
 
 Only `diarization` runs the speaker separation. Recording-level embeddings in
 the other modes use VAD, fixed three-second windows, batched inference, quality
@@ -353,8 +356,9 @@ Ergebnis: `result.transcript` wie ohne das Feld, dazu
   seine `speaker_ref`, hat aber `vector` und `cos` `null`: sein Zustand ist der gesendete Zentroid, gemessen wurde
   nichts. Ein kurzer Turn einer neuen Stimme traegt deren im Abschnitt gemessenen Zentroid.
 - `text`: die ASR-Woerter, deren Mitte im Turn liegt (sonst der naechste Turn). Die Wortzeiten kommen aus einer
-  MMS_FA-Zwangsausrichtung (der WXC-Aligner) des ganzen Transkripts ueber den ganzen Abschnitt; Woerter ohne
-  lateinische Buchstaben (Zahlen, Zeichen) bekommen die Zeit ihres Nachbarn. Hoechstens 64 Turns.
+  MMS_FA-Zwangsausrichtung (der WXC-Aligner) des ganzen Transkripts ueber den ganzen Abschnitt, auch fuer kyrillische
+  und griechische Woerter; Zahlen, Zeichen und andere Schriften bekommen eine Zeit neben ihrem Nachbarwort. Hoechstens
+  64 Turns.
 - Ablauf: ASR und Sprecherteil laufen parallel und stehen beide an derselben GPU-Sperre an. Sprecherteil = seg-3.0 auf
   dem Abschnitt (Sprachmaske), ReDimNet2-Fenster 1,5 s (Schritt 0,5 s) und 3 s (Schritt 1,0 s) in Server-Batches
   <= 8. Welche Fenster gerechnet werden, entscheidet wie im Bench Silero (p > 0,5 je 512 Samples, mindestens 30 %
@@ -364,7 +368,7 @@ Ergebnis: `result.transcript` wie ohne das Feld, dazu
   des Abschnitts, neue Stimme ab 1 s Stuetze, Wechselstrafe 3, Turns unter 0,5 s Sprache werden eingegliedert.
 - Teilerfolg statt Fehler: scheitert der Sprecherteil (`SPEAKER_TURNS_UNAVAILABLE`), ist das Audio laenger als 60 s
   (`SPEAKER_TURNS_AUDIO_TOO_LONG`), ist `result.speaker_turns` `null`; liefert die Ausrichtung keine Wortzeiten
-  (`SPEAKER_TURNS_WORDS_UNALIGNED`, z. B. Text ohne lateinische Buchstaben, oder der MMS_FA-Checkpoint fehlt
+  (`SPEAKER_TURNS_WORDS_UNALIGNED`, z. B. Text nur aus Zahlen oder in arabischer Schrift, oder der MMS_FA-Checkpoint fehlt
   inzwischen lokal: dann wird er nicht geladen und schon gar nicht heruntergeladen), haben die Turns leeren `text`. In allen
   Faellen bleibt `result.transcript.text`, `status` ist `partial`; Genesis3 nimmt dann den Abschnitt als eine Zeile.
 - `models` nennt zusaetzlich `embedding` (ReDimNet2-B6) und `segmentation` (`pyannote/segmentation-3.0`),

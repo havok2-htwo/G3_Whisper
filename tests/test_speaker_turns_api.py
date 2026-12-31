@@ -184,9 +184,19 @@ class SectionWordsTests(unittest.TestCase):
         self.assertEqual([w["word"] for w in words], ["21.", "Am", "21.", "November", "sind", "30", "%"])
         self.assertEqual([w["t0"] for w in words], [0.5, 0.5, 0.5, 1.4, 2.1, 2.1, 2.1])
 
+    def test_a_number_with_its_own_time_keeps_it(self) -> None:
+        aligned = [
+            {"t0": 1.0, "t1": 1.5, "word": "Gut."},
+            {"t0": 4.4, "t1": 5.0, "word": "15", "estimated": True},
+            {"t0": 5.0, "t1": 5.4, "word": "Euro"},
+        ]
+        self.assertEqual([w["t0"] for w in v2.section_words("Gut. 15 Euro", aligned)], [1.0, 4.4, 5.0])
+
     def test_nothing_aligned_gives_no_words(self) -> None:
         self.assertEqual(v2.section_words("Hallo Welt", []), [])
         self.assertEqual(v2.section_words("", [{"t0": 0, "t1": 1, "word": "x"}]), [])
+        guessed = [{"t0": 0.0, "t1": 1.0, "word": "Hallo", "estimated": True}]
+        self.assertEqual(v2.section_words("Hallo", guessed), [])
 
 
 # ---------------------------------------------------------------------------
