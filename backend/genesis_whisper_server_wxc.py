@@ -618,6 +618,7 @@ def _chunk_words(
     ``times`` are the measured ones, None where MMS_FA has none: numbers, signs, other scripts, a failed alignment.
     Such tokens stay in the text with a time from their surroundings and carry ``estimated``: right after the word
     before them, right before the next word when a sentence ended in between, spread over the chunk without either.
+    The spare time of a gap lies at a sentence end, because the speaker may change there.
     """
 
     def owned(span: tuple[float, float]) -> bool:
@@ -646,16 +647,18 @@ def _chunk_words(
         neighbour = None
         if before and not _ends_sentence(tokens[first - 1]):
             neighbour = before
-        elif after and not _ends_sentence(run[-1]):
+        elif after and not _SENTENCE_END_RE.search(run[-1]):
             neighbour = after
 
         seconds = [_spoken_seconds(token) for token in run]
         need, room = sum(seconds), right - left
-        scale = 1.0
+        scale, spare = 1.0, 0.0
         if need > room or not (before or after):
             scale, start = room / need, left
+        elif neighbour and neighbour is before:
+            start, spare = left, room - need if after else 0.0
         elif neighbour:
-            start = left if neighbour is before else right - need
+            start = right - need
         elif before and after:
             start = left + (room - need) / 2.0
         else:  # a sentence of its own at the edge of the chunk, where the speech begins or ends
@@ -665,6 +668,9 @@ def _chunk_words(
             if owned(span) or (neighbour is not None and owned(neighbour)):
                 words.append({"t0": span[0], "t1": span[1], "word": token, "estimated": True})
             start = span[1]
+            if spare and _SENTENCE_END_RE.search(token):
+                start += spare / 2.0 if _SENTENCE_END_RE.search(run[-1]) else spare
+                spare, neighbour = 0.0, None
         first = last
     return words
 

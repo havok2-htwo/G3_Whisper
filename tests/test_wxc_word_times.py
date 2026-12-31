@@ -47,6 +47,15 @@ class PlacementTests(unittest.TestCase):
     def test_a_number_that_is_a_sentence_sits_between_its_neighbours(self) -> None:
         words = place(["viele?", "150.", "Danke."], [(0.0, 1.0), None, (4.9, 5.4)])
         self.assertEqual(spans(words)[1], (2.5, 3.4))
+        # "45." looks like an ordinal, but it may be the answer of someone else.
+        words = place(["alt?", "45.", "Danke."], [(0.0, 1.0), None, (4.9, 5.4)])
+        self.assertEqual(spans(words)[1], (2.65, 3.25))
+
+    def test_the_number_after_a_sentence_end_leaves_the_word_before(self) -> None:
+        words = place(["biete", "20.", "30.", "Gut."], [(0.0, 1.0), None, None, (5.0, 5.4)])
+        self.assertEqual(spans(words)[1:3], [(1.0, 1.6), (3.0, 3.6)])
+        words = place(["waren", "20.", "2026", "werden"], [(0.0, 1.0), None, None, (5.0, 5.4)])
+        self.assertEqual(spans(words)[1:3], [(1.0, 1.6), (3.8, 5.0)])
 
     def test_the_edges_of_the_chunk_bound_the_first_and_the_last_run(self) -> None:
         self.assertEqual(spans(place(["150.", "Gut."], [None, (5.0, 5.5)], (2.0, 8.0)))[0], (2.0, 2.9))
