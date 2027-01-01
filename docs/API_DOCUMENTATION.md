@@ -750,8 +750,10 @@ interfaces are unaffected.
 
 `request.session` sends a recording piece by piece while it is still being made. Every answer is the ordinary
 `diarization` result for everything received so far; the service only computes what is new. The answer to the last piece
-(`final: true`) is the result one request over the whole recording gives: same code, same inputs. Finished files keep
-going in one request without `session`.
+(`final: true`) comes from the same code and the same inputs as one request over the whole recording. Single words can
+differ, because the speech model gets its chunks in other batches: measured on recordings of up to 2.3 hours, 0.0 to 0.3 %
+of the words, and at least 99.6 % of the speaking time with the same speaker. Finished files keep going in one request
+without `session`.
 
 ```json
 {

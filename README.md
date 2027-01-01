@@ -688,8 +688,9 @@ A meeting that is still running can be sent piece by piece (mode `diarization` o
 [`diarization` with `session`](docs/API_DOCUMENTATION.md#diarization-with-session-a-recording-that-is-still-running)).
 The service keeps the audio and every model result of the recording in memory (`genesis_whisper_server_session.py`),
 keyed by the exact samples a model was given. Each piece runs the ordinary pipeline over everything so far and pays
-only for what is new. The answer to the last piece is the result one request over the whole recording gives, so a
-live view needs no second run at the end.
+only for what is new. The answer to the last piece comes from the same code and the same inputs as one request over
+the whole recording, so a live view needs no second run at the end. Single words can differ, because the speech model
+gets its chunks in other batches (0.0 to 0.3 % of the words in recordings of up to 2.3 hours).
 
 - Between two full sorts of the voices only the last five minutes are sorted again (`diarize_tail`). A full sort
   follows after a minute at the earliest, later when sorting takes long; the last piece always sorts everything.
