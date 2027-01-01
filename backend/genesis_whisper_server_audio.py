@@ -250,6 +250,20 @@ def load_audio_file(audio_file: BinaryIO, filename: str, target_sample_rate: int
     return _normalize_audio_data(audio_data)
 
 
+def samples_as_they_are(audio_file: BinaryIO, sample_rate: int = 16000) -> Optional[int]:
+    """The number of samples when ``load_audio_file`` takes them straight from the file (no resampler, no ffmpeg) and the
+    format can carry a piece cut from a longer recording (MP3 and Vorbis cannot: every piece would begin with the
+    encoder's own start), else None."""
+
+    try:
+        audio_file.seek(0, os.SEEK_SET)
+        with sf.SoundFile(audio_file) as sound:
+            fits = sound.format in ("WAV", "WAVEX", "FLAC") or (sound.format, sound.subtype) == ("OGG", "OPUS")
+            return sound.frames if fits and sound.samplerate == sample_rate else None
+    except Exception:
+        return None
+
+
 def load_audio_bytes(audio_bytes: bytes, filename: str, target_sample_rate: int = 16000) -> np.ndarray:
     return load_audio_file(io.BytesIO(audio_bytes), filename, target_sample_rate)
 

@@ -237,6 +237,23 @@ class SnapshotTests(unittest.TestCase):
                                + progress.LEARN_WEIGHT * 10.0, places=3)
         self.assertEqual(registry.rates["upload"], progress.DEFAULT_RATES_MS_PER_AUDIO_S["upload"])
 
+    def test_a_piece_of_a_recording_is_planned_by_what_is_new_and_teaches_nothing(self) -> None:
+        registry, clock = _registry()
+        planned = []
+        for number, new in enumerate((None, 15.0)):
+            entry = registry.start(f"{PID[:-1]}{number}", "k1")
+            registry.set_mode(entry, "diarization")
+            registry.set_audio_seconds(entry, 3600.0, new)
+            registry.enter_phase(entry, "vad")
+            shown = registry.snapshot(entry)
+            self.assertEqual(shown["audio_duration_ms"], 3_600_000)
+            planned.append(shown["eta_ms"])
+            rates = dict(registry.rates)
+            clock.now += 2.0
+            registry.finish(entry, "completed")
+            self.assertEqual(registry.rates == rates, new is not None)
+        self.assertLess(planned[1], planned[0] / 100)
+
     def test_failed_requests_keep_their_progress_and_teach_nothing(self) -> None:
         registry, clock, entry = self._diarization()
         registry.enter_phase(entry, "transcription")

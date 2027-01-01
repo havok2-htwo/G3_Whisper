@@ -31,7 +31,7 @@ from .genesis_whisper_server_history import (
     reset_history_audio_store,
     shutdown_history_audio_store,
 )
-from .genesis_whisper_server_gpu import BACKGROUND, INTERACTIVE, PriorityGpuLock, run_blocking_gpu_phase
+from .genesis_whisper_server_gpu import GPU_CLASSES, PriorityGpuLock, run_blocking_gpu_phase
 from .genesis_whisper_server_models import served_model_ids
 from .genesis_whisper_server_presets import FIRST_START_PRESET, load_settings_or_first_start_preset
 from .genesis_whisper_server_progress import registry as progress_registry
@@ -315,11 +315,11 @@ app = create_admin_api(app)
 
 def _whisper_queue_depth() -> int:
     """Accepted but waiting: long jobs the batch worker has not admitted yet, plus every GPU phase (ASR batch,
-    diarization, language detection, interactive or background) waiting for the local GPU lock."""
+    diarization, language detection, of every class) waiting for the local GPU lock."""
     with batch_state_lock:
         waiting_jobs = int(batch_runtime_state.get("waiting_jobs") or 0)
     lock = getattr(app.state, "local_gpu_lock", None)
-    lock_waiters = lock.waiting(INTERACTIVE) + lock.waiting(BACKGROUND) if lock is not None else 0
+    lock_waiters = sum(lock.waiting(gpu_class) for gpu_class in GPU_CLASSES) if lock is not None else 0
     return max(0, waiting_jobs) + lock_waiters
 
 

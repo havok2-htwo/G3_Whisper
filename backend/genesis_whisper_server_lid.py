@@ -31,6 +31,7 @@ import numpy as np
 import torch
 
 from . import g3_debug
+from . import genesis_whisper_server_session as session_memory
 from .genesis_whisper_server_debug import describe_error
 from .genesis_whisper_server_globals import (
     COHERE_FALLBACK_LANGUAGE,
@@ -623,6 +624,15 @@ async def detect_windows(gpu_lock: asyncio.Lock, windows: Sequence[np.ndarray]) 
     Raises LanguageDetectionUnavailable while Cohere 2.0 is not the loaded ASR model.
     """
 
+    memo = session_memory.current()
+    if memo is not None:
+        every = list(windows)
+        return await memo.resolve("lid", [memo.key(window) for window in every],
+                                  lambda positions: _detect_windows(gpu_lock, [every[index] for index in positions]))
+    return await _detect_windows(gpu_lock, windows)
+
+
+async def _detect_windows(gpu_lock: asyncio.Lock, windows: Sequence[np.ndarray]) -> List[LidResult]:
     items = list(windows)
     # Slices of similar lengths: the encoder pays for every batch's padding (see detect_languages).
     order = sorted(range(len(items)), key=lambda index: min(len(items[index]), NATIVE_LID_MAX_SAMPLES))
@@ -923,6 +933,25 @@ async def submit_by_language(
         # The labels stay the caller's; the model decodes every chunk with its own detection, as one job (the key
         # keeps the request's language: "auto" when detection ran, never a detected one).
         languages = None
+    memo = session_memory.current()
+    if memo is not None and not memo.asr_busy:
+        labels = list(languages) if languages else None
+        keys = [(memo.key(segment), labels[index] if labels else None, tuple(processing_key))
+                for index, segment in enumerate(segments)]
+
+        async def compute(positions: Sequence[int]) -> List[Any]:
+            memo.asr_busy = True
+            try:
+                return await submit_by_language(batch_manager, [segments[index] for index in positions], processing_key,
+                                                [labels[index] for index in positions] if labels else None, request_id)
+            finally:
+                memo.asr_busy = False
+
+        results = await memo.resolve("asr", keys, compute)
+        # Another model stood in for a failed one (fail_over_model): its text serves this request only.
+        memo.forget("asr", [key for key, result in zip(keys, results)
+                            if getattr(result, "model_id", None) not in (None, processing_key[0])])
+        return results
     if not languages:
         return await batch_manager.submit_job(segments, token(), processing_key)
     distinct = list(dict.fromkeys(languages))

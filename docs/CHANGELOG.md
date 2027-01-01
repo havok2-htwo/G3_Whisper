@@ -12,6 +12,17 @@ Dieses Dokument wird bewusst knapp gehalten und bei kuenftigen Arbeiten fortgesc
 
 ## Unreleased
 
+- **Laufende Aufnahmen: die Diarisierung waechst mit (01.01.2027):**
+  - **Neu:** `request.session` im Modus `diarization`: Ein Client schickt ein laufendes Meeting stueckweise. Jede Antwort ist das normale Ergebnis fuer alles bisher Gehoerte, gerechnet wird nur das Neue. Die Antwort auf das letzte Stueck (`final`) ist dasselbe Ergebnis wie eine Anfrage ueber die ganze Aufnahme, ein zweiter Lauf entfaellt. Fertige Dateien laufen unveraendert ohne `session`.
+  - Stuecke als WAV, FLAC oder Ogg Opus mit 16 kHz. Opus-Stuecke werden aus einem durchgehenden Encoder geschnitten, mit 400 ms Vorlauf im Pre-Skip; dann gibt es an den Nahtstellen keinen Unterschied (Rezept in `docs/API_DOCUMENTATION.md`).
+  - Die Sitzung haelt Ton und Modellergebnisse nur im Arbeitsspeicher (rund 320 MB je Stunde, hoechstens 4 GiB und 32 Aufnahmen), hoechstens 8 Stunden Aufnahme. Sie endet fuenf Minuten nach dem letzten Stueck oder nach 30 Minuten ohne neues (nach fuenf, wenn eine andere den Platz braucht). Eine Luecke oder eine unbekannte Sitzung beantwortet der Dienst mit `409 SESSION_GAP` und der Stelle, ab der es weitergeht, Platzmangel mit `503 SESSION_LIMIT`.
+  - Zwischen zwei vollen Sortierungen der Stimmen wird nur der Schluss neu sortiert (`diarize_tail`), damit eine Antwort in der zweiten Stunde so schnell kommt wie in der ersten.
+  - **Neue GPU-Klasse** zwischen Live-Anfragen und Dateien: Eine laufende Aufnahme rechnet in Viertel-Scheiben (RTX 3090: Mitte 33 ms, 99 % unter 90 ms), dazwischen kommt jede Live-Anfrage an die Reihe. Ein Rueckstand, der schneller kommt als gesprochen, wartet bei den Dateien. `queued` in `GET /v1/load` zaehlt die Klasse mit.
+  - **Lange Aufnahmen halten andere Anfragen nicht mehr auf, auch fertige Dateien nicht:** Das Sortieren der Stimmen gibt den Python-Prozess zwischendurch frei. Zwei Stunden: 12 statt 58 s, laengster Stillstand 0,12 statt 1,9 s (gleicher Rechner, gleiche Last). Die Nachpruefung der Sprecher vergleicht nicht mehr jedes Fenster mit jedem Beitrag. Die Ergebnisse sind Bit fuer Bit dieselben.
+  - Auf Linux sucht numpy keine 2-MB-Speicherseiten mehr (`NUMPY_MADVISE_HUGEPAGE=0` in `backend/__init__.py`, eine eigene Angabe gewinnt). Auf einem Rechner, der wochenlang laeuft, gibt es davon keine mehr am Stueck, und der Dienst stand waehrend der Suche bis zu 3 s still.
+  - Uploads an `/v2/audio/process` bis 64 MiB bleiben im Arbeitsspeicher; vorher landete alles ueber 1 MiB kurz als Datei im Temp-Ordner.
+  - `GET /v2/capabilities` meldet `session`. Tests: `tests/test_meeting_session.py`, `GrowingRecordingTests` und `LongRecordingTests` in `tests/test_local_diarization.py`, `tests/test_speaker_refinement.py`.
+
 - **Sprechertrennung verliert keine Zahlen und keine kyrillischen Woerter mehr (31.12.):**
   - **Fix:** Im Modus `diarization` fehlte jedes Wort ohne lateinische Buchstaben: "Das Angebot liegt bei 4.500 Euro" wurde zu "Das Angebot liegt bei Euro", eine ukrainische oder russische Aufnahme kam ganz ohne Text zurueck. Der Wortaligner MMS_FA kennt nur a-z, und was er nicht messen konnte, fiel weg.
   - Kyrillische und griechische Woerter werden fuer die Ausrichtung in lateinische Buchstaben umgeschrieben und bekommen gemessene Zeiten, auch bei den Live-Sprechern (`speaker_turns`). Akzente zaehlen jetzt als ihr Grundbuchstabe ("été" wurde als "t" ausgerichtet).

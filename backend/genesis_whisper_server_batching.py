@@ -24,7 +24,7 @@ from .genesis_whisper_server_globals import (
 from . import genesis_whisper_server_progress as progress
 from .genesis_whisper_server_perf import asr_audio_rate
 from .genesis_whisper_server_gpu import (
-    BACKGROUND,
+    GPU_CLASSES,
     INTERACTIVE,
     add_gpu_activity_listener,
     current_gpu_class,
@@ -119,11 +119,17 @@ class TranscriptionJob:
         self.started_at: Optional[float] = None
         # The tracked request that submitted this job (docs/254), told when the job first reaches the GPU.
         self.progress_entry = progress.current_entry()
-        # GPU class of the submitting request (current_gpu_class): interactive jobs get the GPU first.
-        self.interactive = current_gpu_class() == INTERACTIVE
+        # GPU class of the submitting request (current_gpu_class): the jobs of an earlier class get the GPU first.
+        self.gpu_class = current_gpu_class()
         self.cancel_requested = False
         self.finished = False
         self.done: asyncio.Future = loop.create_future()
+
+    @property
+    def rank(self) -> int:
+        """Place of the job's class in GPU_CLASSES: 0 is served first."""
+
+        return GPU_CLASSES.index(self.gpu_class)
 
     @property
     def total_segments(self) -> int:
@@ -195,14 +201,14 @@ class WhisperBatchManager:
       the long job cannot starve under a steady stream of live requests
     * jobs served by a batch rotate to the end of the active list, so the
       next anchor is always the job that waited longest (also across keys)
-    * interactive jobs (submitted under GPU class interactive) go first:
-      while one has pending chunks, batches are planned from the interactive
-      jobs only (all rules above apply among them) and take the GPU lock as
-      interactive; a batch of background jobs takes it as background. No
-      ageing for background jobs (owner decision)
+    * the jobs go in the order of their GPU class (GPU_CLASSES: interactive,
+      live, background): while one of an earlier class has pending chunks,
+      batches are planned from that class only (all rules above apply among
+      them); a batch takes the GPU lock in its class. No ageing for
+      background jobs (owner decision)
     * a batch is planned only once the worker owns the GPU lock, so a job
-      that arrives while the worker waits for the lock still rides in it; a
-      background wait turns interactive when an interactive job arrives
+      that arrives while the worker waits for the lock still rides in it; the
+      wait moves to an earlier class when a job of that class arrives
     * a batch is never held back to collect more jobs: with a free GPU a job
       runs at once, and while the GPU is busy the jobs that arrive meanwhile
       share the next batch
@@ -215,8 +221,10 @@ class WhisperBatchManager:
         self._waiting: Deque[str] = deque()
         self._active: List[str] = []
         self._wake = asyncio.Event()
-        # Set when an interactive job is submitted; ends a background wait for the GPU lock (_acquire_gpu).
-        self._interactive_arrived = asyncio.Event()
+        # The place in GPU_CLASSES the worker waits for the GPU lock in (0 also when it does not wait). A job of an
+        # earlier class sets the event, which ends that wait (_acquire_gpu).
+        self._waiting_rank = 0
+        self._more_urgent = asyncio.Event()
         self._worker_task: Optional[asyncio.Task] = None
         self._stop_event = asyncio.Event()
         self._last_batch_was_fast_path = False
@@ -300,14 +308,14 @@ class WhisperBatchManager:
             loop=asyncio.get_running_loop(),
         )
         self._jobs[job.key] = job
-        if job.is_long and not self._long_slot_available(limits, job.interactive):
+        if job.is_long and not self._long_slot_available(limits, job.rank):
             self._waiting.append(job.key)
         else:
             self._active.append(job.key)
         self._update_queue_state()
         self._wake.set()
-        if job.interactive:
-            self._interactive_arrived.set()
+        if job.rank < self._waiting_rank:
+            self._more_urgent.set()
         try:
             return await job.done
         finally:
@@ -499,15 +507,15 @@ class WhisperBatchManager:
     def _eligible_jobs(self) -> List[TranscriptionJob]:
         return [job for job in self._active_jobs() if job.has_pending()]
 
-    def _long_slot_available(self, limits: Dict[str, Any], interactive: bool = False) -> bool:
-        """A free slot for one more active long job. An interactive long job counts only the interactive long
-        jobs: background long jobs cannot run while it waits, so it never waits for them."""
+    def _long_slot_available(self, limits: Dict[str, Any], rank: int = len(GPU_CLASSES) - 1) -> bool:
+        """A free slot for one more active long job of the class at ``rank``. It counts only the long jobs of its
+        own and earlier classes: those of later classes cannot run while it waits, so it never waits for them."""
 
         max_parallel = int(limits["max_parallel_long_jobs"])
         if max_parallel <= 0:
             return True
         active_long = sum(
-            1 for job in self._active_jobs() if job.is_long and (job.interactive or not interactive)
+            1 for job in self._active_jobs() if job.is_long and job.rank <= rank
         )
         return active_long < max_parallel
 
@@ -516,18 +524,18 @@ class WhisperBatchManager:
             return True
         limits = self._get_limits()
         return any(
-            key in self._jobs and self._long_slot_available(limits, self._jobs[key].interactive)
+            key in self._jobs and self._long_slot_available(limits, self._jobs[key].rank)
             for key in self._waiting
         )
 
     def _promote_waiting(self, limits: Dict[str, Any]) -> None:
         promoted = False
-        # Interactive long jobs first, FIFO inside each class.
-        for key in sorted(self._waiting, key=lambda key: not (key in self._jobs and self._jobs[key].interactive)):
+        # In the order of the classes, FIFO inside each.
+        for key in sorted(self._waiting, key=lambda key: self._jobs[key].rank if key in self._jobs else 0):
             job = self._jobs.get(key)
             if job is None:
                 self._waiting.remove(key)
-            elif self._long_slot_available(limits, job.interactive):
+            elif self._long_slot_available(limits, job.rank):
                 self._waiting.remove(key)
                 self._active.append(key)
                 promoted = True
@@ -543,11 +551,10 @@ class WhisperBatchManager:
         eligible = self._eligible_jobs()
         if not eligible:
             return BatchPlan(items=[], fast_path=False)
-        # Interactive jobs before background jobs. While one has chunks, background chunks do not even fill up
+        # One class per batch, the earliest first. While it has chunks, those of a later class do not even fill up
         # the batch: a 4 s live chunk next to fifteen 25 s background chunks takes ~2 s on the GPU, alone ~0.06 s.
-        interactive = [job for job in eligible if job.interactive]
-        if interactive:
-            eligible = interactive
+        first = min(job.rank for job in eligible)
+        eligible = [job for job in eligible if job.rank == first]
         max_segments = max(1, int(limits["max_segments"]))
         max_audio_seconds = max(1.0, float(limits["max_audio_seconds"]))
 
@@ -693,10 +700,6 @@ class WhisperBatchManager:
             self._idle_waiting = False
 
     @staticmethod
-    def _plan_is_interactive(plan: BatchPlan) -> bool:
-        return any(item.job.interactive for item in plan.items)
-
-    @staticmethod
     async def _withdraw_acquire(acquire: asyncio.Future) -> bool:
         """Withdraw a pending lock acquisition; True when it had already got the lock (the caller owns it)."""
 
@@ -705,38 +708,38 @@ class WhisperBatchManager:
             await asyncio.wait((acquire,))
         return not acquire.cancelled() and acquire.exception() is None
 
-    async def _acquire_gpu(self, interactive: bool) -> None:
-        """Take the GPU lock for the next batch, in the class of its jobs.
+    async def _acquire_gpu(self, rank: int) -> None:
+        """Take the GPU lock for the next batch, in the class of its jobs (``rank`` in GPU_CLASSES).
 
-        A background wait is withdrawn and repeated as interactive as soon as an interactive job is submitted,
-        so a live request never queues behind the background slices that were ahead of the worker. With a
+        The wait is withdrawn and repeated in the class of a more urgent job as soon as one is submitted, so a
+        live request never queues behind the background slices that were ahead of the worker. With a
         plain ``asyncio.Lock`` (tests) the class makes no difference.
         """
 
         while True:
-            if interactive:
+            rank = min([rank, *(job.rank for job in self._eligible_jobs())])
+            if rank == 0:
                 with gpu_class_scope(INTERACTIVE):
                     await self._gpu_lock.acquire()
                 return
-            self._interactive_arrived.clear()
-            if any(job.interactive for job in self._eligible_jobs()):
-                interactive = True
-                continue
-            with gpu_class_scope(BACKGROUND):
-                # The task copies the context, so the lock sees the background class.
+            self._more_urgent.clear()
+            self._waiting_rank = rank
+            with gpu_class_scope(GPU_CLASSES[rank]):
+                # The task copies the context, so the lock sees the class.
                 acquire = asyncio.ensure_future(self._gpu_lock.acquire())
-            arrived = asyncio.ensure_future(self._interactive_arrived.wait())
+            arrived = asyncio.ensure_future(self._more_urgent.wait())
             try:
                 await asyncio.wait((acquire, arrived), return_when=asyncio.FIRST_COMPLETED)
             except BaseException:
+                self._waiting_rank = 0
                 arrived.cancel()
                 if await self._withdraw_acquire(acquire):
                     self._gpu_lock.release()
                 raise
             arrived.cancel()
+            self._waiting_rank = 0
             if await self._withdraw_acquire(acquire):
                 return
-            interactive = True
 
     async def _worker_loop(self):
         try:
@@ -766,7 +769,7 @@ class WhisperBatchManager:
                     await asyncio.sleep(0)
                     continue
 
-                await self._acquire_gpu(self._plan_is_interactive(plan))
+                await self._acquire_gpu(min(item.job.rank for item in plan.items))
                 try:
                     # Planned (again) only now that the GPU is ours: a job that arrived while the worker waited
                     # for the lock rides in this batch instead of waiting for the next round.

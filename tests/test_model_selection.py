@@ -1527,9 +1527,13 @@ class ClientDiscoveryTests(unittest.TestCase):
         self.assertEqual(
             set(body),
             {"schema_version", "service", "model", "models", "language", "modes", "embedding", "diarization",
-             "speaker_turns", "progress"},
+             "speaker_turns", "progress", "session"},
         )
         self.assertEqual((body["schema_version"], body["service"]), ("2.0", "asr"))
+        self.assertEqual(body["session"], {
+            "supported": True, "mode": "diarization", "sample_rate": 16000, "formats": ["wav", "flac", "ogg/opus"],
+            "opus_pre_roll_ms": 400, "max_seconds": 28800, "idle_seconds": 1800,
+        })
         self.assertEqual(
             body["model"],
             {"id": COHERE_V2_MODEL_ID, "label": "Cohere Transcribe 2.0 (2B)", "backend": "cohere_transcribe_v2", "loaded": True},

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import math
 import time
+from bisect import bisect_right
 from dataclasses import dataclass
 from typing import Any, Literal, Mapping, Sequence, cast
 
@@ -142,23 +143,32 @@ def _merge_intervals(intervals: Sequence[tuple[int, int]]) -> list[tuple[int, in
 
 
 def _overlaps_any(start_ms: int, end_ms: int, intervals: Sequence[tuple[int, int]]) -> bool:
-    return any(other_end > start_ms and other_start < end_ms for other_start, other_end in intervals)
+    """``intervals`` from ``_merge_intervals``: sorted and apart, so only the first one that ends later can overlap."""
+
+    position = bisect_right(intervals, start_ms, key=lambda interval: interval[1])
+    return position < len(intervals) and intervals[position][0] < end_ms
+
+
+def _turns_by_speaker(turns: Sequence[Mapping[str, Any]]) -> dict[str, np.ndarray]:
+    """Speaker -> starts, ends and indices of their turns, three rows."""
+
+    grouped: dict[str, list[tuple[int, int, int]]] = {}
+    for index, turn in enumerate(turns):
+        grouped.setdefault(str(turn["speaker_id"]), []).append((int(turn["start_ms"]), int(turn["end_ms"]), index))
+    return {speaker_id: np.array(rows, np.int64).T for speaker_id, rows in grouped.items()}
 
 
 def _find_unique_containing_turn(
-    turns: Sequence[Mapping[str, Any]],
+    turns_by_speaker: Mapping[str, np.ndarray],
     speaker_id: str,
     start_ms: int,
     end_ms: int,
 ) -> int | None:
-    matches = [
-        index
-        for index, turn in enumerate(turns)
-        if str(turn["speaker_id"]) == speaker_id
-        and int(turn["start_ms"]) <= start_ms
-        and int(turn["end_ms"]) >= end_ms
-    ]
-    return matches[0] if len(matches) == 1 else None
+    if speaker_id not in turns_by_speaker:
+        return None
+    starts, ends, indices = turns_by_speaker[speaker_id]
+    matches = indices[(starts <= start_ms) & (ends >= end_ms)]
+    return int(matches[0]) if len(matches) == 1 else None
 
 
 def _stable_seed_indices(cloud: SpeakerCloud) -> list[int]:
@@ -257,6 +267,7 @@ def _build_proposals(
             if seed_prototype is not None:
                 seed_prototypes[speaker_id] = seed_prototype
 
+    turns_by_speaker = _turns_by_speaker(turns)
     mapped_turns: dict[tuple[str, int], int] = {}
     evidence_by_turn: dict[int, list[_WindowEvidence]] = {}
     votes_by_turn: dict[int, list[_WindowVote]] = {}
@@ -275,7 +286,7 @@ def _build_proposals(
             if end_ms <= start_ms:
                 continue
             turn_index = _find_unique_containing_turn(
-                turns,
+                turns_by_speaker,
                 source_speaker_id,
                 start_ms,
                 end_ms,

@@ -16,7 +16,7 @@ from fastapi.testclient import TestClient
 from backend import genesis_whisper_server as server
 from backend import genesis_whisper_server_auth as auth
 from backend.genesis_whisper_server_globals import batch_runtime_state, batch_state_lock
-from backend.genesis_whisper_server_gpu import BACKGROUND, INTERACTIVE, PriorityGpuLock, gpu_class_scope
+from backend.genesis_whisper_server_gpu import GPU_CLASSES, PriorityGpuLock, gpu_class_scope
 
 
 class LoadRouteTests(unittest.TestCase):
@@ -72,23 +72,23 @@ class LoadRouteTests(unittest.TestCase):
         async def scenario() -> int:
             lock = PriorityGpuLock()
             await lock.acquire()
-            with gpu_class_scope(INTERACTIVE):
-                interactive = asyncio.ensure_future(lock.acquire())
-            with gpu_class_scope(BACKGROUND):
-                background = asyncio.ensure_future(lock.acquire())
+            waiters = []
+            for gpu_class in GPU_CLASSES:
+                with gpu_class_scope(gpu_class):
+                    waiters.append(asyncio.ensure_future(lock.acquire()))
             await asyncio.sleep(0)
             with mock.patch.object(server.app, "state", SimpleNamespace(local_gpu_lock=lock)):
                 queued = server._whisper_queue_depth()
-            for waiter in (interactive, background):
+            for waiter in waiters:
                 waiter.cancel()
-            await asyncio.gather(interactive, background, return_exceptions=True)
+            await asyncio.gather(*waiters, return_exceptions=True)
             return queued
 
         with batch_state_lock:
             before = batch_runtime_state.get("waiting_jobs")
             batch_runtime_state["waiting_jobs"] = 2
         try:
-            self.assertEqual(asyncio.run(scenario()), 4)
+            self.assertEqual(asyncio.run(scenario()), 5)  # one of every class
         finally:
             with batch_state_lock:
                 batch_runtime_state["waiting_jobs"] = before

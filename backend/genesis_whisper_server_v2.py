@@ -7,9 +7,11 @@ import datetime
 import inspect
 import json
 import math
+import re
 import sys
 import time
 import uuid
+from bisect import bisect_left
 from dataclasses import dataclass, field
 from functools import partial
 from typing import Any, Mapping, Sequence
@@ -21,7 +23,7 @@ from starlette.datastructures import FormData, UploadFile as StarletteUploadFile
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.formparsers import MultiPartException, MultiPartParser
 
-from .genesis_whisper_server_audio import get_audio_duration_seconds, load_audio_file
+from .genesis_whisper_server_audio import get_audio_duration_seconds, load_audio_file, samples_as_they_are
 from .genesis_whisper_server_auth import authorize_api_key, get_auth_store
 from .genesis_whisper_server_batching import served_model_id
 from .genesis_whisper_server_chunking import combine_transcription_chunks, split_audio_for_whisper
@@ -76,6 +78,7 @@ from . import genesis_whisper_server_progress as progress
 from .genesis_whisper_server_gpu import (
     BACKGROUND,
     INTERACTIVE,
+    LIVE,
     reset_gpu_class,
     run_blocking_gpu_phase,
     run_sliced_gpu_phase,
@@ -110,6 +113,7 @@ from .genesis_whisper_server_speaker_matching import (
 from .genesis_whisper_server_speaker_audio import build_unknown_speaker_audio_assets
 from .genesis_whisper_server_speaker_refinement import refine_speaker_turns
 from .genesis_whisper_server_segmentation import SEGMENTATION_MODEL_NAME
+from . import genesis_whisper_server_session as session_memory
 from .genesis_whisper_server_speaker_turns import (
     assign_words_to_turns as assign_section_words,
     parse_speaker_turns_request,
@@ -119,6 +123,8 @@ from .genesis_whisper_server_speaker_turns import (
 from .genesis_whisper_server_storage import log_transcription, normalize_settings
 from .genesis_whisper_server_turn_gate import finalize_segment_text, prefilter_turns
 from .genesis_whisper_server_wxc import (
+    CHUNK_PAD_S,
+    SAMPLE_RATE,
     WHOLE_AUDIO_MAX_S,
     align_chunk_slice,
     alignment_bounds,
@@ -126,7 +132,9 @@ from .genesis_whisper_server_wxc import (
     build_language_superchunks,
     build_superchunks,
     finish_verification,
+    measure_word_times,
     mms_available_locally,
+    owned_words,
     padded_chunk_audio,
     plan_verification_windows,
     silero_frame_probs,
@@ -139,6 +147,7 @@ from .genesis_whisper_server_vid import EmbeddedVoiceWindow, VoiceWindow, embed_
 
 V2_SCHEMA_VERSION = "2.0"
 V2_REQUEST_JSON_MAX_BYTES = 16 * 1024 * 1024
+V2_UPLOAD_IN_MEMORY_BYTES = 64 * 1024 * 1024  # two hours of Opus at 64 kbit/s, half an hour of WAV
 V2_MODES = ("embedding", "transcript", "transcript_embedding", "diarization")
 SPEAKER_REFINEMENT_MODES = {"off", "shadow", "conservative"}
 MAX_EXPECTED_SPEAKERS = 64
@@ -147,6 +156,9 @@ TURN_MERGE_GAP_MS = 250
 # segment "language_source" in diarization: the segment ran in its speaker's language, or in its own turn's.
 LANGUAGE_SOURCE_SPEAKER = "speaker"
 LANGUAGE_SOURCE_TURN = "turn"
+# Every full sort of a running recording asks for the language of every voice again; less of it is enough on the way.
+LID_RUNNING_POOL_SECONDS = 10.0
+SESSION_ID_RE = re.compile(r"[A-Za-z0-9_-]{32,64}")  # random: whoever knows it can add to the recording
 
 
 @dataclass
@@ -162,7 +174,7 @@ class V2ApiError(RuntimeError):
 
 
 class _BoundedV2MultipartParser(MultiPartParser):
-    """Apply the metadata limit to text *and* file-style request parts.
+    """Apply the metadata limit to text *and* file-style request parts, and keep ordinary uploads off the disk.
 
     Starlette's ``max_part_size`` intentionally applies only to ordinary form
     fields.  A client may nevertheless send the JSON part with a filename, in
@@ -170,6 +182,8 @@ class _BoundedV2MultipartParser(MultiPartParser):
     length check.  Count ``request`` bytes in the streaming callback so at most
     16 MiB ever reaches either memory or the temporary-file spool.
     """
+
+    spool_max_size = V2_UPLOAD_IN_MEMORY_BYTES  # Starlette writes more than 1 MiB to a temporary file
 
     def __init__(self, *args: Any, request_part_max_bytes: int, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
@@ -200,6 +214,30 @@ def _validate_object_keys(value: Mapping[str, Any], allowed: set[str], path: str
         )
 
 
+def _parse_session(value: Any, mode: str) -> dict[str, Any] | None:
+    """``request.session``: this upload is the next piece of a growing recording (genesis_whisper_server_session).
+
+    ``offset_samples``: where the piece starts in the recording (16 kHz); ``final``: the recording is complete.
+    """
+
+    if value is None:
+        return None
+    field = {"field": "request.session"}
+    if mode != "diarization":
+        raise V2ApiError(422, "INVALID_REQUEST", "session ist nur im Modus 'diarization' erlaubt.", details=field)
+    if not isinstance(value, dict):
+        raise V2ApiError(422, "INVALID_REQUEST", "session muss ein Objekt sein.", details=field)
+    _validate_object_keys(value, {"id", "offset_samples", "final"}, "request.session")
+    session_id, offset, final = value.get("id"), value.get("offset_samples", 0), value.get("final", False)
+    if not isinstance(session_id, str) or not SESSION_ID_RE.fullmatch(session_id):
+        raise V2ApiError(422, "INVALID_REQUEST", "session.id: 32 bis 64 Zeichen aus A-Z a-z 0-9 _ -.", details=field)
+    if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+        raise V2ApiError(422, "INVALID_REQUEST", "session.offset_samples muss eine Zahl ab 0 sein.", details=field)
+    if not isinstance(final, bool):
+        raise V2ApiError(422, "INVALID_REQUEST", "session.final muss ein boolescher Wert sein.", details=field)
+    return {"id": session_id, "offset_samples": offset, "final": final}
+
+
 def _parse_request_json(raw_value: str | None) -> dict[str, Any]:
     if raw_value is None:
         raise V2ApiError(400, "INVALID_MULTIPART", "Multipart-Feld 'request' fehlt.")
@@ -212,7 +250,7 @@ def _parse_request_json(raw_value: str | None) -> dict[str, Any]:
     if not isinstance(payload, dict):
         raise V2ApiError(422, "INVALID_REQUEST", "Request-JSON muss ein Objekt sein.")
     _validate_object_keys(
-        payload, {"schema_version", "mode", "diarization", "language", "speaker_turns", "model"}, "request"
+        payload, {"schema_version", "mode", "diarization", "language", "speaker_turns", "model", "session"}, "request"
     )
     if payload.get("schema_version") != V2_SCHEMA_VERSION:
         raise V2ApiError(422, "INVALID_REQUEST", "schema_version muss '2.0' sein.")
@@ -260,6 +298,7 @@ def _parse_request_json(raw_value: str | None) -> dict[str, Any]:
         except ValueError as exc:
             raise V2ApiError(422, "INVALID_REQUEST", str(exc), details={"field": "request.speaker_turns"}) from exc
 
+    session_value = _parse_session(payload.get("session"), mode)
     diarization = payload.get("diarization")
     if mode != "diarization":
         if diarization is not None:
@@ -333,6 +372,7 @@ def _parse_request_json(raw_value: str | None) -> dict[str, Any]:
         "mode": mode,
         "language": normalized_language,
         **({"model": requested_model} if requested_model is not None else {}),
+        **({"session": session_value} if session_value is not None else {}),
         "diarization": {
             "expected_speakers": expected,
             "known_speakers": known,
@@ -507,13 +547,33 @@ ALIGN_SLICE_CHUNKS = 4
 async def _embed_windows_sliced(request: Request, windows: Sequence[VoiceWindow]) -> list[EmbeddedVoiceWindow]:
     """Embed many windows without holding the GPU lock for the whole list."""
 
-    parts = await run_sliced_gpu_phase(
-        request.app.state.local_gpu_lock,
-        list(windows),
-        embed_voice_windows,
-        EMBED_SLICE_WINDOWS,
-    )
-    return [item for part in parts for item in part]
+    async def compute(positions: Sequence[int]) -> list[EmbeddedVoiceWindow]:
+        parts = await run_sliced_gpu_phase(
+            request.app.state.local_gpu_lock,
+            [windows[index] for index in positions],
+            embed_voice_windows,
+            session_memory.slice_size(EMBED_SLICE_WINDOWS),
+        )
+        return [item for part in parts for item in part]
+
+    memo = session_memory.current()
+    if memo is None:
+        return await compute(range(len(windows)))
+    keys = await asyncio.to_thread(lambda: [memo.key(window.audio) for window in windows])  # hashes the stitched ones
+    known = await memo.resolve("voice", keys, compute)
+    # The vector belongs to the samples; everything else to the window that asks now.
+    return [
+        EmbeddedVoiceWindow(
+            vector=item.vector,
+            start_ms=window.start_ms,
+            end_ms=window.end_ms,
+            clean_duration_seconds=window.clean_duration_seconds,
+            quality=window.quality,
+            stitched=window.stitched,
+            source_spans=window.source_spans,
+        )
+        for window, item in zip(windows, known)
+    ]
 
 
 async def _extract_speaker_clouds(
@@ -542,6 +602,30 @@ async def _align_words_sliced(
     ``allow_download`` False: a missing MMS_FA checkpoint raises instead of being fetched under the GPU lock."""
 
     bounds = alignment_bounds(chunks)
+    memo = session_memory.current()
+    if memo is not None:
+        # The times of a chunk depend on its samples and its text, who owns a word at a seam on the neighbours: the
+        # first is remembered, the second decided anew.
+        keys = [
+            (max(0.0, a - CHUNK_PAD_S), min(len(audio) / SAMPLE_RATE, b + CHUNK_PAD_S), text)
+            for (a, b), text in zip(chunks, texts)
+        ]
+
+        async def measure(positions: Sequence[int]) -> list[Any]:
+            parts = await run_sliced_gpu_phase(
+                request.app.state.local_gpu_lock,
+                list(positions),
+                partial(measure_word_times, allow_download=allow_download),
+                session_memory.slice_size(ALIGN_SLICE_CHUNKS),
+                audio,
+                chunks,
+                texts,
+            )
+            return [item for part in parts for item in part]
+
+        measured = await memo.resolve("align", keys, measure)
+        memo.forget("align", [key for key, item in zip(keys, measured) if not item.complete])
+        return await asyncio.to_thread(owned_words, range(len(chunks)), measured, chunks, bounds)
     parts = await run_sliced_gpu_phase(
         request.app.state.local_gpu_lock,
         list(range(len(chunks))),
@@ -817,9 +901,14 @@ async def _detect_speaker_languages(
     turns share one batched detection pass. A turn keeps its speaker's language unless its own result reaches
     LID_TURN_OVERRIDE_CONFIDENCE for another one (turn_language): a cluster that mixes an English speaker
     with German interjections of others, or a speaker switching for a sentence.
+
+    A ``light`` request of a growing recording asks only for voices it knows too little of. The language of the others
+    is what their turns gave when they were detected: kept by the audio, never by the label, which every sort gives
+    anew. Their turns since the last full sort follow with the next one, in one batch.
     """
 
     started = time.monotonic()
+    memo = session_memory.current()
     turns_by_speaker: dict[str, list[Mapping[str, Any]]] = {}
     for turn in exclusive_turns:
         turns_by_speaker.setdefault(str(turn["speaker_id"]), []).append(turn)
@@ -830,13 +919,8 @@ async def _detect_speaker_languages(
         )
         for label in labels
     }
-    pooled: dict[str, np.ndarray] = {}
-    for label in labels:
-        spans = _speaker_lid_spans(speaker_clouds.get(label), turns_by_speaker.get(label, []))
-        if _span_seconds(spans) >= LID_MIN_SPEECH_SECONDS:
-            pooled[label] = _spans_audio(audio, spans)
     # Turn windows ride in the same pass as the speakers: (turn index, window seconds) per window.
-    windows: list[np.ndarray] = list(pooled.values())
+    turn_windows: list[np.ndarray] = []
     turn_owners: list[tuple[int, float]] = []
     for index, turn in enumerate(asr_turns):
         if (int(turn["end_ms"]) - int(turn["start_ms"])) / 1000.0 < LID_TURN_MIN_SECONDS:
@@ -845,18 +929,44 @@ async def _detect_speaker_languages(
         turn_audio = audio[max(0, round(int(turn["start_ms"]) * 16)) : min(len(audio), round(int(turn["end_ms"]) * 16))]
         for window in split_windows(turn_audio):
             if len(window):
-                windows.append(window)
+                turn_windows.append(window)
                 turn_owners.append((index, len(window) / 16000.0))
 
+    turn_detected: list[Any] = [None] * len(turn_windows)
+    asked = list(range(len(turn_windows)))
+    kept: dict[str, Any] = {}
+    if memo is not None and memo.light:
+        turn_detected = memo.known("lid", [memo.key(window) for window in turn_windows])
+        heard: dict[str, list[tuple[Any, float]]] = {}
+        for (index, window_seconds), result in zip(turn_owners, turn_detected):
+            if result is not None:
+                heard.setdefault(str(asr_turns[index]["speaker_id"]), []).append((result, window_seconds))
+        for label, items in heard.items():
+            if 2 * sum(seconds for _, seconds in items) >= min(LID_RUNNING_POOL_SECONDS, speech_seconds.get(label, 0.0)):
+                kept[label] = pool_results([result for result, _ in items], [seconds for _, seconds in items])
+        asked = [position for position, (index, _) in enumerate(turn_owners)
+                 if turn_detected[position] is None and str(asr_turns[index]["speaker_id"]) not in kept]
+    pooled: dict[str, np.ndarray] = {}
+    for label in labels:
+        if label in kept:
+            continue
+        spans = _speaker_lid_spans(speaker_clouds.get(label), turns_by_speaker.get(label, []),
+                                   LID_MAX_POOL_SECONDS if memo is None or memo.final else LID_RUNNING_POOL_SECONDS)
+        if _span_seconds(spans) >= LID_MIN_SPEECH_SECONDS:
+            pooled[label] = _spans_audio(audio, spans)
+
     warnings: list[dict[str, Any]] = []
-    results: dict[str, Any] = {label: None for label in labels}
+    results: dict[str, Any] = {label: kept.get(label) for label in labels}
     turn_results: dict[int, Any] = {}
-    if windows:
+    if pooled or turn_windows:
         try:
-            detected = await detect_windows(request.app.state.local_gpu_lock, windows)
-            results.update(dict(zip(pooled, detected[: len(pooled)])))
+            windows = [*pooled.values(), *(turn_windows[position] for position in asked)]
+            detected = await detect_windows(request.app.state.local_gpu_lock, windows) if windows else []
+            results.update(dict(zip(pooled, detected)))
+            for position, result in zip(asked, detected[len(pooled) :]):
+                turn_detected[position] = result
             per_turn: dict[int, list[tuple[Any, float]]] = {}
-            for (index, window_seconds), result in zip(turn_owners, detected[len(pooled) :]):
+            for (index, window_seconds), result in zip(turn_owners, turn_detected):
                 per_turn.setdefault(index, []).append((result, window_seconds))
             turn_results = {
                 index: pool_results([result for result, _ in items], [weight for _, weight in items])
@@ -869,7 +979,7 @@ async def _detect_speaker_languages(
                 file=sys.stderr,
             )
             warnings.append(unavailable_warning(str(exc)))
-            results = {label: None for label in labels}
+            results = {label: kept.get(label) for label in labels}
             turn_results = {}
 
     resolved = resolve_speaker_languages(results, speech_seconds)
@@ -1038,7 +1148,7 @@ async def _wxc_transcribe_segments(
     vad_started = time.monotonic()
     # The local diarization engine already ran Silero on the same audio for its window filter.
     probs = speech_probs if speech_probs is not None else await asyncio.to_thread(silero_frame_probs, audio)
-    regions = speech_regions_from_probs(probs)
+    regions = await asyncio.to_thread(speech_regions_from_probs, probs)
     timings["vad"] = round((time.monotonic() - vad_started) * 1000)
     if not regions:
         raise WxcNoSpeechError("Silero fand keine Sprachregionen.")
@@ -1057,7 +1167,7 @@ async def _wxc_transcribe_segments(
         else []
     )
     if len({language for _, _, language in language_spans}) > 1:
-        chunks, chunk_languages = build_language_superchunks(regions, language_spans)
+        chunks, chunk_languages = await asyncio.to_thread(build_language_superchunks, regions, language_spans)
     else:
         chunks = build_superchunks(regions)
         if speaker_languages is not None:
@@ -1075,7 +1185,7 @@ async def _wxc_transcribe_segments(
     # would otherwise scatter a loop like "So. So. So." into single-word
     # sentences, where the per-sentence filter can never see the repetition.
     if apply_repetition_filter:
-        texts = [filter_repeated_patterns(text) for text in texts]
+        texts = await asyncio.to_thread(lambda: [filter_repeated_patterns(text) for text in texts])
     timings["transcription"] = round((time.monotonic() - asr_started) * 1000)
 
     align_started = time.monotonic()
@@ -1083,8 +1193,11 @@ async def _wxc_transcribe_segments(
     words = await _align_words_sliced(request, audio, chunks, texts)
     timings["alignment"] = round((time.monotonic() - align_started) * 1000)
 
-    assign_words_to_turns(words, gated_turns)
-    sentences = words_to_sentences(words, overlaps)
+    def spoken_sentences() -> list[dict[str, Any]]:
+        assign_words_to_turns(words, gated_turns)
+        return words_to_sentences(words, overlaps)
+
+    sentences = await asyncio.to_thread(spoken_sentences)
     bounds = alignment_bounds(chunks)
 
     verify_started = time.monotonic()
@@ -1094,28 +1207,32 @@ async def _wxc_transcribe_segments(
     verification = await asyncio.to_thread(finish_verification, verify_windows, verify_kept, verify_embedded)
     timings["verification"] = round((time.monotonic() - verify_started) * 1000)
 
-    transcript_segments: list[dict[str, Any]] = []
-    for index, sentence in enumerate(sentences):
-        text = sentence["text"].strip()
-        if apply_repetition_filter:
-            text = filter_repeated_patterns(text)
-        if not text:
-            continue
-        segment = {
-            "index": index,
-            "start_ms": round(sentence["t0"] * 1000),
-            "end_ms": round(sentence["t1"] * 1000),
-            "diarization_speaker_id": str(sentence["speaker"]),
-            "text": text,
-            "overlap": bool(sentence["overlap"]),
-        }
-        if "verified_from" in sentence:
-            segment["verified_from"] = str(sentence["verified_from"])
-        if chunk_languages and speaker_languages is not None:
-            language = _chunk_language_at((sentence["t0"] + sentence["t1"]) / 2.0, bounds, chunk_languages)
-            segment["language"] = language
-            segment["language_source"] = speaker_languages.segment_source(sentence["speaker"], language)
-        transcript_segments.append(segment)
+    def to_segments() -> list[dict[str, Any]]:
+        segments: list[dict[str, Any]] = []
+        for index, sentence in enumerate(sentences):
+            text = sentence["text"].strip()
+            if apply_repetition_filter:
+                text = filter_repeated_patterns(text)
+            if not text:
+                continue
+            segment = {
+                "index": index,
+                "start_ms": round(sentence["t0"] * 1000),
+                "end_ms": round(sentence["t1"] * 1000),
+                "diarization_speaker_id": str(sentence["speaker"]),
+                "text": text,
+                "overlap": bool(sentence["overlap"]),
+            }
+            if "verified_from" in sentence:
+                segment["verified_from"] = str(sentence["verified_from"])
+            if chunk_languages and speaker_languages is not None:
+                language = _chunk_language_at((sentence["t0"] + sentence["t1"]) / 2.0, bounds, chunk_languages)
+                segment["language"] = language
+                segment["language_source"] = speaker_languages.segment_source(sentence["speaker"], language)
+            segments.append(segment)
+        return segments
+
+    transcript_segments = await asyncio.to_thread(to_segments)
 
     speech_seconds = sum(b - a for a, b in regions)
     diagnostics = {
@@ -1137,10 +1254,7 @@ async def _wxc_transcribe_segments(
 def _chunk_language_at(moment: float, bounds: Sequence[float], chunk_languages: Sequence[str]) -> str:
     """Language of the chunk that owns ``moment`` (the seam ownership of the word alignment)."""
 
-    for index, language in enumerate(chunk_languages):
-        if bounds[index] < moment <= bounds[index + 1]:
-            return language
-    return chunk_languages[-1]
+    return chunk_languages[bisect_left(bounds, moment, 1, len(chunk_languages)) - 1]
 
 
 def _enter_asr_phase(request: Request, total_chunks: int) -> str | None:
@@ -1293,12 +1407,16 @@ async def _process_diarization(
     pipeline_mode: str = "wxc",
     language_override: str | None = None,
 ) -> tuple[dict[str, Any], dict[str, int], dict[str, Any], list[dict[str, Any]], str]:
-    expected_speakers = configuration.get("expected_speakers")
+    memo = session_memory.current()
+    on_the_way = memo is not None and not memo.final
+    # How many speakers there are (expected_speakers, every known voice at least) is a statement about the complete
+    # recording: while it runs, some of them have not spoken yet and would split the voices of the others.
+    expected_speakers = None if on_the_way else configuration.get("expected_speakers")
     known_speakers = list(configuration.get("known_speakers") or [])
     speaker_refinement_mode = str(configuration.get("speaker_refinement") or "off")
     include_unknown_speaker_audio = bool(configuration.get("unknown_speaker_audio", False))
     diarization_started = time.monotonic()
-    min_speakers = len(known_speakers) if expected_speakers is None and known_speakers else None
+    min_speakers = len(known_speakers) if known_speakers and expected_speakers is None and not on_the_way else None
     speech_probs: np.ndarray | None = None
     # The diarization runs in this process; a missing seg-3.0 checkpoint is reported like an unreachable model
     # (503 MODEL_UNAVAILABLE, not retryable).
@@ -1556,7 +1674,8 @@ async def _process_diarization(
                 **_speaker_language_fields(diarization_label),
             }
         )
-        public_embeddings = cloud.public_embeddings()
+        # A running recording sends all of this again with every piece: one vector per voice is enough until the end.
+        public_embeddings = await asyncio.to_thread(cloud.public_embeddings, *((0,) if on_the_way else ()))
         public_speaker = {
             "speaker_id": unmatched_public_ids[diarization_label],
             "diarization_speaker_id": diarization_label,
@@ -1659,6 +1778,32 @@ async def _process_diarization(
     return result, timings, models, warnings, transcript_text
 
 
+async def _enter_session(wanted: Mapping[str, Any], owner: str | None, audio: np.ndarray) -> session_memory.Session:
+    """The locked session of ``request.session`` with the uploaded piece appended."""
+
+    if wanted["offset_samples"] + len(audio) > session_memory.MAX_SESSION_SECONDS * SAMPLE_RATE:
+        raise V2ApiError(413, "SESSION_TOO_LONG", "Die Aufnahme ist fuer eine Sitzung zu lang.")
+    try:
+        return await session_memory.registry.enter(wanted["id"], owner, wanted["offset_samples"], audio, wanted["final"])
+    except session_memory.SessionGap as exc:
+        # Not retryable as it is: the client goes on at ``samples``, 0 = from the start.
+        raise V2ApiError(409, "SESSION_GAP", str(exc), details={"samples": exc.samples}) from exc
+    except session_memory.SessionLimit as exc:
+        raise V2ApiError(503, "SESSION_LIMIT", "Zu viele Aufnahmen laufen gleichzeitig.", True) from exc
+
+
+def _session_answer(session: session_memory.Session, final: bool) -> dict[str, Any]:
+    """The ``session`` block of a complete answer: where the client goes on, and what the answer cost."""
+
+    memo = session.memo
+    memo.end_step()
+    block = {"id": session.id, "samples": memo.samples, "final": final, "new_ms": round(session.new_seconds * 1000),
+             "light": memo.light, "computed": dict(memo.fresh), "remembered": dict(memo.reused),
+             "bytes": memo.size_bytes()}
+    session.computed, session.finished = memo.samples, final
+    return block
+
+
 def create_v2_capabilities_api(app: FastAPI) -> FastAPI:
     @app.get("/v2/capabilities")
     async def capabilities_v2():
@@ -1703,6 +1848,8 @@ def create_v2_capabilities_api(app: FastAPI) -> FastAPI:
             "speaker_turns": speaker_turns_capability(speaker_turns_available()),
             # Genesis3 docs/254: X-Progress-ID on the POST, then GET /v2/progress/{id} while it runs.
             "progress": progress.capability(),
+            # A diarization request may carry one piece of a growing recording (request.session).
+            "session": session_memory.capability(),
         }
 
     return app
@@ -1743,6 +1890,8 @@ def create_v2_api(app: FastAPI) -> FastAPI:
         gpu_class_token = None
         progress_status = "failed"
         request_model_token = None
+        session: session_memory.Session | None = None
+        session_token = None
         try:
             try:
                 api_key_id = _authorize_v2_request(http_request)
@@ -1770,20 +1919,44 @@ def create_v2_api(app: FastAPI) -> FastAPI:
                     details={"field": "request.speaker_turns", "reason": "not_supported"},
                 )
             filename = file.filename or "upload"
+            session_request = parsed.get("session")
+            piece_samples = None
+            if session_request is not None:
+                piece_samples = await asyncio.to_thread(samples_as_they_are, file.file, SAMPLE_RATE)
+                if piece_samples is None:
+                    raise V2ApiError(
+                        422,
+                        "INVALID_REQUEST",
+                        "Ein Stueck einer laufenden Aufnahme muss WAV, FLAC oder Ogg Opus mit 16000 Hz sein.",
+                        details={"field": "file", "sample_rate": SAMPLE_RATE},
+                    )
             decode_started = time.monotonic()
             try:
-                audio = await asyncio.to_thread(load_audio_file, file.file, filename)
+                if piece_samples == 0 and session_request["offset_samples"] > 0:
+                    audio = np.zeros(0, np.float32)  # nothing new since the last piece: the recording just ends here
+                else:
+                    audio = await asyncio.to_thread(load_audio_file, file.file, filename)
             except HTTPException as exc:
                 raise V2ApiError(400, "AUDIO_DECODE_FAILED", str(exc.detail), False) from exc
             except Exception as exc:
                 raise V2ApiError(400, "AUDIO_DECODE_FAILED", f"Audiodatei konnte nicht dekodiert werden: {exc}") from exc
             decode_ms = round((time.monotonic() - decode_started) * 1000)
+            if session_request is not None:
+                session = await _enter_session(session_request, api_key_id, audio)
+                session.memo.begin_step(session_request["final"])
+                session_token = session_memory.bind(session.memo)
+                audio = session.memo.audio()
             audio_duration_ms = round(get_audio_duration_seconds(audio) * 1000)
             if progress_entry is not None:
-                progress.registry.set_audio_seconds(progress_entry, audio_duration_ms / 1000.0)
+                progress.registry.set_audio_seconds(progress_entry, audio_duration_ms / 1000.0,
+                                                    None if session is None else session.new_seconds)
                 progress.enter_phase("processing")
             # Every GPU phase and ASR job of this request (also in its tasks and threads) waits in this class.
-            gpu_class_token = set_gpu_class(request_gpu_class(mode, audio_duration_ms / 1000.0))
+            if session is None:
+                gpu_class = request_gpu_class(mode, audio_duration_ms / 1000.0)
+            else:
+                gpu_class = LIVE if session.is_live() else BACKGROUND
+            gpu_class_token = set_gpu_class(gpu_class)
             filter_enabled = repetition_filter_enabled(http_request.headers.get(REPETITION_FILTER_HEADER))
             gate_enabled = http_request.headers.get("x-g3-turn-gate", "").strip().lower() not in ("off", "0", "false", "no")
             pipeline_mode = (
@@ -1896,19 +2069,19 @@ def create_v2_api(app: FastAPI) -> FastAPI:
                 models["asr"]["language"] = _static_language_decision(parsed.get("language")).language
             total_ms = round((time.monotonic() - request_started) * 1000)
             timings["total"] = total_ms
+            billed_seconds = get_audio_duration_seconds(audio) if session is None else session.new_seconds
             if api_key_id:
-                get_auth_store().record_api_key_usage(api_key_id, get_audio_duration_seconds(audio))
-            _record_log(
-                http_request,
-                request_id,
-                mode,
-                asr_model_id,
-                total_ms,
-                transcription_ms,
-                embedding_ms,
-                transcript_text,
-            )
-            if history_audio_wanted():
+                get_auth_store().record_api_key_usage(api_key_id, billed_seconds)
+            # The steps of a growing recording repeat its text so far: the history gets the recording once, at its end,
+            # with what all its steps took. Its debug audio would only be the last piece, so there is none.
+            spent_ms = (total_ms, transcription_ms, embedding_ms)
+            if session is not None:
+                spent_ms = session.spent_ms = tuple(a + (b or 0) for a, b in zip(session.spent_ms, spent_ms))
+            if session is None or (session_request["final"] and session.logged != len(audio)):
+                if session is not None:
+                    session.logged = len(audio)
+                _record_log(http_request, request_id, mode, asr_model_id, *spent_ms, transcript_text)
+            if session is None and history_audio_wanted():
                 try:
                     await asyncio.to_thread(
                         capture_history_audio,
@@ -1932,6 +2105,7 @@ def create_v2_api(app: FastAPI) -> FastAPI:
                     "timings_ms": timings,
                     "result": result,
                     "warnings": warnings,
+                    **({"session": _session_answer(session, session_request["final"])} if session is not None else {}),
                 },
             )
         except V2ApiError as exc:
@@ -1965,6 +2139,10 @@ def create_v2_api(app: FastAPI) -> FastAPI:
                 request_started=request_started,
             )
         finally:
+            if session_token is not None:
+                session_memory.unbind(session_token)
+            if session is not None:
+                session_memory.registry.leave(session)
             if request_model_token is not None:
                 unbind_request_model(request_model_token)
             if progress_entry is not None:

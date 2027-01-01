@@ -746,6 +746,83 @@ keeps transcript/embedding response shapes unchanged: no refinement object, no r
 label, and no embedded MP3. Existing `/transcribe/` and `/v1/audio/transcriptions`
 interfaces are unaffected.
 
+#### `diarization` with `session`: a recording that is still running
+
+`request.session` sends a recording piece by piece while it is still being made. Every answer is the ordinary
+`diarization` result for everything received so far; the service only computes what is new. The answer to the last piece
+(`final: true`) is the result one request over the whole recording gives: same code, same inputs. Finished files keep
+going in one request without `session`.
+
+```json
+{
+  "schema_version": "2.0",
+  "mode": "diarization",
+  "diarization": { "known_speakers": [], "speaker_refinement": "conservative" },
+  "session": { "id": "0b6f4c1e5d3a4a5c9a41d2f07b8e6c13", "offset_samples": 480000, "final": false }
+}
+```
+
+- `id`: 32 to 64 characters `A-Z a-z 0-9 _ -`, chosen by the client, new and random for every recording. It belongs to
+  the API key it was first used with.
+- `offset_samples` (default `0`): where this piece starts in the recording, in samples at 16 kHz. `0` starts a session.
+- `final` (default `false`): the recording is complete with this piece.
+- `file`: only the new piece, as WAV, FLAC or Ogg Opus with 16 kHz (`422` otherwise: converting would shift the samples
+  at every seam, and MP3 or Vorbis would start anew at every one). Stereo is mixed to mono like any upload. A `final`
+  piece may be empty (a WAV without samples).
+- Every other field of a `diarization` request is allowed and may change from piece to piece (a speaker who was given a
+  name meanwhile). The answer to the last piece follows what that request says. How many speakers there are
+  (`expected_speakers`, or as many as `known_speakers`) counts only with the last piece: before it, some of them may not
+  have spoken yet.
+- Before the last piece an unknown voice carries one vector (`kind: "prototype"`), the last answer carries all of them.
+
+The answer carries `session` next to `result`:
+
+```json
+"session": {
+  "id": "0b6f4c1e5d3a4a5c9a41d2f07b8e6c13", "samples": 640000, "final": false, "new_ms": 10000, "light": false,
+  "computed": { "seg": 10, "s3.0": 20, "asr": 1 }, "remembered": { "seg": 20, "s3.0": 55, "asr": 1 }, "bytes": 4100000
+}
+```
+
+- `samples` is the `offset_samples` of the next piece. `new_ms` is the audio no answer had covered before, i.e. what
+  this request is measured and logged with.
+- `light: true`: only the last five minutes were sorted again. `computed` and `remembered` count model results;
+  `bytes` is the memory the session holds.
+
+What a client has to know:
+
+- Earlier sentences may still change: more context corrects a word or a speaker. Replace the whole transcript with every
+  answer. Speaker ids are numbered anew in every answer; a client that shows names keeps them by comparing the speaking
+  times with the answer before.
+- One piece at a time per recording; a second one waits for the first.
+- A piece may be sent again when its answer got lost: what the session already has is skipped. The answer to the last
+  piece can be asked for again for five minutes, with the last piece or an empty one.
+- `409 SESSION_GAP` with `error.details.samples`: go on from there. `0` means that nothing is known here (the service was
+  restarted, or no piece came for 30 minutes, five when the memory is needed for others): send the recording from its
+  start, in one piece or several. Also when a repeated part is not what the session has. So a client keeps the whole
+  recording until it has the last answer.
+- `503 SESSION_LIMIT` (`retryable: true`): no memory for a new recording or for more of this one right now. The `final`
+  piece of a known recording is always accepted.
+- `413 SESSION_TOO_LONG`: more than eight hours (`max_seconds`).
+- Longer pieces cost less, shorter ones show more: about 12 to 20 s, cut where nobody speaks, suits a live view, 60 s a
+  recording nobody watches.
+- The recording stays in the memory of the service until five minutes after the last piece, never on its disk (only an
+  upload of more than 64 MiB passes through a temporary file, like any other). The history gets one entry, with the last
+  piece and the time all of them took.
+
+**Opus.** A piece encoded on its own starts wrong, because an Opus decoder needs the packets before. Cut the pieces from
+the packets of ONE continuous encoder instead (16 kHz mono, 20 ms packets, for example 64 kbit/s). Each piece is an Ogg
+Opus file of its own:
+
+1. It starts with the packets of the 400 ms (`opus_pre_roll_ms`, 20 packets) before its first sample, as far as there are
+   any, followed by the packets that hold its samples. The encoder runs ahead by its lookahead (104 samples with libopus
+   at 16 kHz), so sample `n` of the recording is at `n + 104` of the decoder's output.
+2. The pre-skip in its `OpusHead` covers everything before its first sample: pre-roll plus lookahead, in samples at
+   48 kHz. The input sample rate in `OpusHead` is 16000; the service decodes at that rate.
+3. Granule positions start at 0 in every piece. The last page ends at pre-skip + 3 x the samples of the piece.
+
+Then the decoded pieces are the samples of the uncut stream. `offset_samples` never counts the pre-roll.
+
 #### v2 errors
 
 Errors use the same schema/version/request ID but `status: "failed"`:
@@ -775,9 +852,10 @@ Relevant status codes:
 
 - `400`: missing multipart parts, invalid JSON, or audio decode failure
 - `401`: missing/invalid Whisper client API key after public API protection is enabled
-- `413`: `request` JSON exceeds 16 MiB
+- `409`: `SESSION_GAP`, the piece does not continue the running recording (`details.samples`: go on from there)
+- `413`: `request` JSON exceeds 16 MiB; `SESSION_TOO_LONG` for a running recording of more than eight hours
 - `422`: invalid schema/mode, IDs, counts, profile vectors, or insufficient usable speech; `MODEL_NOT_LOADED` for a `request.model` this server does not serve (`details.loaded_models` lists the served ids)
-- `503`: a required local model is unavailable (`MODEL_UNAVAILABLE`, `retryable: false`); for a `diarization` request also when no seg-3.0 checkpoint can be loaded
+- `503`: a required local model is unavailable (`MODEL_UNAVAILABLE`, `retryable: false`); for a `diarization` request also when no seg-3.0 checkpoint can be loaded; `SESSION_LIMIT` (`retryable: true`) when too many recordings run at once
 - `500`: unexpected local processing failure
 
 The former G3_DIA error codes (`DIA_NOT_CONFIGURED`, `DIA_AUTH_FAILED`,
@@ -853,7 +931,11 @@ Response shape:
   "embedding": { "id": "ReDimNet2-B6" },
   "diarization": { "configured": true, "engine": "local", "model": "g3-whisper/seg3-redimnet2-v4" },
   "speaker_turns": { "supported": true, "embedding_model": "ReDimNet2-B6", "dimension": 192, "max_known_speakers": 16 },
-  "progress": { "supported": true, "header": "X-Progress-ID", "path": "/v2/progress/{progress_id}", "ttl_seconds": 285 }
+  "progress": { "supported": true, "header": "X-Progress-ID", "path": "/v2/progress/{progress_id}", "ttl_seconds": 285 },
+  "session": {
+    "supported": true, "mode": "diarization", "sample_rate": 16000, "formats": ["wav", "flac", "ogg/opus"],
+    "opus_pre_roll_ms": 400, "max_seconds": 28800, "idle_seconds": 1800
+  }
 }
 ```
 
@@ -869,6 +951,7 @@ Notes:
 - `diarization.engine` ist immer `local` (seg-3.0 + ReDimNet2 im Prozess); das Feld bleibt fuer Clients, die es lesen. Der fruehere Wert `dia` (externer G3_DIA-Server) kommt nicht mehr vor. `model` ist `g3-whisper/seg3-redimnet2-v4`.
 - `speaker_turns` (siehe [`transcript` mit `speaker_turns`](#transcript-mit-speaker_turns-live-sprecher)): `supported: true` nur bei `speaker_turns_enabled`, nutzbarem seg-3.0-Checkpoint und lokal vorhandenem MMS_FA-Checkpoint (`<torch-hub>/checkpoints/model.pt`, fuer die Wortzeiten), sonst `{ "supported": false }`. Die Abfrage prueft nur Dateien, laedt kein Modell und wartet nie auf ein laufendes Laden.
 - `progress` (siehe [`GET /v2/progress/{progress_id}`](#get-v2progressprogress_id)): fehlt bei aelteren Servern; dann gibt es keine Fortschrittsabfrage und ein Client fragt nicht nach.
+- `session` (see [`diarization` with `session`](#diarization-with-session-a-recording-that-is-still-running)): `diarization` takes a running recording piece by piece. Missing on older servers, which answer `request.session` with 422. `idle_seconds` is how long a recording waits for its next piece.
 - Older servers answer this path with the HTML landing page and status 200, not with 404. A client must treat a non-JSON answer as "not available".
 
 ### `GET /v2/progress/{progress_id}`
@@ -912,7 +995,7 @@ Felder:
 - `progress`: 0-1 ueber alle Phasen, jede Phase gewichtet mit ihrer erwarteten Dauer; faellt nie zurueck. `1.0` nur bei `completed`.
 - `elapsed_ms`: seit Beginn des POST (bis zum Ende, wenn fertig).
 - `eta_ms`: geschaetzte Restzeit. Rest der aktuellen Phase aus ihrer bisherigen Rate (ohne Wartezeit auf die GPU) plus die erwartete Dauer der restlichen Phasen (Millisekunden je Audiosekunde: gemessene Startwerte, laufend ersetzt durch den Mittelwert fertiger Auftraege dieses Prozesses ab 30 s Audio), skaliert damit, wie schnell dieser Auftrag bisher lief. `null`, solange das nicht ehrlich schaetzbar ist: Audio noch nicht dekodiert, `state` `waiting`, oder eine Phase ohne Einheiten laeuft schon laenger als erwartet. `0` nach dem Ende.
-- `audio_duration_ms`: Laenge des dekodierten Audios, vorher `null`.
+- `audio_duration_ms`: Laenge des dekodierten Audios, vorher `null`. Bei einem Stueck mit `session` ist es die ganze Aufnahme bis hierher; `eta_ms` rechnet nur mit dem neuen Teil.
 
 Fehler: `401` mit `error.code` `INVALID_API_KEY` wie die anderen v2-Routen; `404` mit `error.code` `PROGRESS_NOT_FOUND` fuer unbekannte, abgelaufene und fremde IDs (ein anderer Key sieht nie, ob eine ID existiert).
 
@@ -1054,7 +1137,7 @@ call in the request). `?history=1` adds `history`.
   divided by its length (capped at 1.0). The caller is identified by the `X-G3-Client` header (up to 64 characters
   `[A-Za-z0-9._:-]`), else a SHA-256 of its API key, else its IP.
 - `queued`: long jobs the batch worker has not admitted yet plus every GPU phase (ASR batch, diarization, language
-  detection; interactive and background) waiting for the local GPU lock.
+  detection; of live requests, running recordings and files) waiting for the local GPU lock.
 - `gpus`: the cards this service uses, NVML utilisation of the whole card (all processes) sampled once per second;
   empty without NVML.
 - `history`: 15 minutes in 90 buckets of 10 s, oldest first, empty buckets as zeros; `others_busy` excludes the caller.
@@ -1407,7 +1490,7 @@ Notes:
 - `huggingface_token` can be stored via this route and is then reused by later manual cache downloads and runtime model loads.
 - `batch_max_segments` defaults to `16` and `batch_max_audio_seconds` to `100`; together they cap one worker batch. The audio cap bounds both the VRAM a Cohere batch needs and the time a live request waits for the running bulk batch (about 1 s at 100 s of audio on an RTX 4090/5090).
 - `scheduler_long_job_min_chunks` (default `5`) marks a request with at least that many chunks as a long job; `scheduler_max_parallel_long_jobs` (default `2`, `0` = unlimited) caps how many long jobs are scheduled at once, further ones wait FIFO. Short requests never wait for a slot, and an interactive long job (see the next point) only counts the interactive long jobs.
-- GPU priority: every local GPU phase (ASR batches, language detection, embeddings, seg-3.0, ReDimNet, MMS_FA, verification) waits for one GPU lock with two classes. Interactive: `embedding`, `transcript` and `transcript_embedding` up to 60 s of audio (with their language detection and `speaker_turns`), `/v1/audio/transcriptions`, `/transcribe/` and the admin routes. Background: every phase of `diarization` and a `transcript`/`transcript_embedding` longer than 60 s, including its ASR batches. A background waiter gets the lock only while no interactive one waits, FIFO inside each class. A running hold is never interrupted, so a live request waits at most for the bulk slice or ASR batch that is running (an ASR batch up to `batch_max_audio_seconds`: about 1 s at the default 100 s, about 2.3 s at 400 s on an RTX 3090), never for the queue behind it. Background work has no ageing: it waits as long as interactive work keeps arriving. While interactive jobs have chunks, ASR batches are built from them only; a batch is put together once the worker owns the GPU lock, so a request that arrives while the worker waits still rides in that batch.
+- GPU priority: every local GPU phase (ASR batches, language detection, embeddings, seg-3.0, ReDimNet, MMS_FA, verification) waits for one GPU lock with three classes. Interactive: `embedding`, `transcript` and `transcript_embedding` up to 60 s of audio (with their language detection and `speaker_turns`), `/v1/audio/transcriptions`, `/transcribe/` and the admin routes. Live: a running recording (`request.session`) that keeps pace with the clock, in slices a quarter of the usual size. Background: every other phase of `diarization` and a `transcript`/`transcript_embedding` longer than 60 s, including its ASR batches. A waiter gets the lock only while none of a higher class waits, FIFO inside each class. A running hold is never interrupted, so a live request waits at most for the bulk slice or ASR batch that is running (an ASR batch up to `batch_max_audio_seconds`: about 1 s at the default 100 s, about 2.3 s at 400 s on an RTX 3090), never for the queue behind it. Background work has no ageing: it waits as long as interactive work keeps arriving. While jobs of a higher class have chunks, ASR batches are built from them only; a batch is put together once the worker owns the GPU lock, so a request that arrives while the worker waits still rides in that batch.
 - `scheduler_first_chunk_fast_path` (default `true`) gives a request that has not been served yet a small batch of its own instead of a seat in a full batch of a long recording; batches are always shared round-robin between active requests.
 - `cuda_memory_trim_after_batch` defaults to `true`: once every local GPU phase (ASR batches, ReDimNet clouds, MMS_FA alignment, verification, embeddings, startup warmups, model reloads) has been quiet for 5 s, Whisper releases the unused process-wide CUDA allocator pool so the idle footprint stays near the model floor on a shared GPU; the next request re-reserves its pool (about +80 ms once for a ReDimNet batch). Disable it only on a dedicated GPU.
 - `cohere_cuda_graphs` defaults to `true`: Cohere 2.0 on CUDA is decoded by the server's own greedy decoder: one decoder step recorded as a CUDA graph and replayed per token, plus encoder graphs for batches of up to 2 rows (no `torch.compile`). Batches are padded to 1/2/4/8/16 rows and 10/20/26/35 s; all shapes are recorded when the model loads and pin about 0.74 GB (RTX 5090, bf16). More than 16 rows and any failure decode with `model.generate`; about 1 in 10 texts differs from eager decoding in single words. Changing it does not reload the model (`model_reloaded` stays `false`); it applies on the next model load (server restart or a change of model, device, precision or cache path). `int8_bnb`, CPU loads, Whisper and Parakeet ignore it.

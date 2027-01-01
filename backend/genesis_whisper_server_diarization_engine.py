@@ -32,6 +32,7 @@ from . import genesis_whisper_server_wxc as _wxc
 from .genesis_whisper_server_debug import describe_error
 from .genesis_whisper_server_globals import current_settings, settings_lock
 from . import genesis_whisper_server_progress as progress
+from . import genesis_whisper_server_session as session_memory
 from .genesis_whisper_server_gpu import run_sliced_gpu_phase
 from .genesis_whisper_server_local_diarization import (
     BATCH_WINDOW_SCALES,
@@ -41,6 +42,7 @@ from .genesis_whisper_server_local_diarization import (
     Features,
     assemble_windows,
     diarize_features,
+    diarize_tail,
     plan_scale_starts,
     result_to_diarization_payload,
     speech_frames_from_seg,
@@ -48,6 +50,7 @@ from .genesis_whisper_server_local_diarization import (
 from .genesis_whisper_server_segmentation import (
     SEGMENTATION_MODEL_NAME,
     chunk_count,
+    chunk_layout,
     segment_audio_range,
     segment_audio_range_with_overlap,
     segmentation_available,
@@ -62,6 +65,7 @@ from .genesis_whisper_server_speaker_turns import (
 from .genesis_whisper_server_vid import (
     REDIMNET_WINDOW_SAMPLES,
     VoiceWindow,
+    diarization_batch_windows,
     embed_diarization_windows,
     embed_voice_windows,
     prepare_diarization_half,
@@ -132,12 +136,31 @@ async def segment_sliced(lock: asyncio.Lock, audio: np.ndarray, *, overlap: bool
         parts = await run_sliced_gpu_phase(lock, list(range(total)), segment_audio_range, SEGMENTATION_SLICE_CHUNKS,
                                            audio)
         return segmentation_payload(np.concatenate(parts) if parts else segment_audio_range([], audio))
-    parts = await run_sliced_gpu_phase(lock, list(range(total)), segment_audio_range_with_overlap,
-                                       SEGMENTATION_SLICE_CHUNKS, audio)
+    memo = session_memory.current()
+    if memo is not None and total:
+        # A growing recording: the full chunks stay, only new ones and the zero-padded tail chunk run.
+        full = chunk_layout(len(audio))[0]
+        with settings_lock:
+            checkpoint = current_settings.get("segmentation_model_path") or ""
+        chunks, new = memo.grid("seg" + checkpoint, range(full))  # chunks are only ever missing at the end
+        fresh = await _segment_chunks(lock, audio, range(full - len(new), total))
+
+        def joined() -> List[np.ndarray]:
+            chunks.put(new, *(part[: len(new)] for part in fresh))
+            return [np.concatenate([a, b[len(new):]]) for a, b in zip(chunks.get(slice(0, full)), fresh)]
+
+        return segmentation_payload(*await asyncio.to_thread(joined))
+    return segmentation_payload(*await _segment_chunks(lock, audio, range(total)))
+
+
+async def _segment_chunks(lock: asyncio.Lock, audio: np.ndarray, chunks: range) -> tuple[np.ndarray, np.ndarray]:
+    """(activations, soft overlap probability) of consecutive chunks."""
+
+    parts = await run_sliced_gpu_phase(lock, list(chunks), segment_audio_range_with_overlap,
+                                       session_memory.slice_size(SEGMENTATION_SLICE_CHUNKS), audio)
     if not parts:
         parts = [segment_audio_range_with_overlap([], audio)]
-    return segmentation_payload(np.concatenate([data for data, _ in parts]),
-                                np.concatenate([prob for _, prob in parts]))
+    return np.concatenate([data for data, _ in parts]), np.concatenate([prob for _, prob in parts])
 
 
 def _embed_native(windows: Sequence[VoiceWindow], window_samples: int) -> List[np.ndarray]:
@@ -188,18 +211,28 @@ async def embed_diarization_scales(
     starts: Mapping[str, np.ndarray],
     scales: Mapping[str, tuple[float, float]],
 ) -> Dict[str, np.ndarray]:
-    """``embed_scales`` with the FP16 copy (``_embed_diarization``), ``HALF_EMBED_SLICE_AUDIO_S`` per lock hold."""
+    """``embed_scales`` with the FP16 copy (``_embed_diarization``), ``HALF_EMBED_SLICE_AUDIO_S`` per lock hold; a
+    growing recording holds it for one batch at a time and only for windows it has not embedded yet."""
+
+    memo = session_memory.current()
+
+    async def embed(n: int, chosen: np.ndarray) -> np.ndarray:
+        per_hold = max(1, int(HALF_EMBED_SLICE_AUDIO_S * SAMPLE_RATE / n)) if memo is None else diarization_batch_windows(n)
+        parts = await run_sliced_gpu_phase(lock, _windows_at(audio, chosen, n),
+                                           partial(_embed_diarization, window_samples=n), per_hold)
+        vectors = [vector for part in parts for vector in part]
+        return np.stack(vectors).astype(np.float32) if vectors else np.zeros((0, 192), np.float32)
 
     out: Dict[str, np.ndarray] = {}
-    for name, (length_s, _) in scales.items():
-        n = int(round(length_s * SAMPLE_RATE))
-        windows = _windows_at(audio, starts[name], n)
-        if not windows:
-            out[name] = np.zeros((0, 192), np.float32)
+    for name, (length_s, hop_s) in scales.items():
+        n, hop = int(round(length_s * SAMPLE_RATE)), int(round(hop_s * SAMPLE_RATE))
+        if memo is None:
+            out[name] = await embed(n, starts[name])
             continue
-        per_hold = max(1, int(HALF_EMBED_SLICE_AUDIO_S / length_s))
-        parts = await run_sliced_gpu_phase(lock, windows, partial(_embed_diarization, window_samples=n), per_hold)
-        out[name] = np.stack([vector for part in parts for vector in part]).astype(np.float32)
+        rows = np.asarray(starts[name], np.int64) // hop  # plan_window_starts: every start is a multiple of the hop
+        table, new = memo.grid(name, rows)
+        table.put(new, await embed(n, new * hop))
+        out[name], = table.get(rows)
     return out
 
 
@@ -250,6 +283,7 @@ async def run_local_diarization(
     vectors = await embed(lock, samples, starts, {k: v for k, v in BATCH_WINDOW_SCALES.items() if k != lazy})
     vectors[lazy] = np.zeros((len(starts[lazy]), 192), np.float32)
     loop = asyncio.get_running_loop()
+    memo = session_memory.current()
 
     def embed075(starts_s: np.ndarray) -> np.ndarray:
         """Worker thread: run the sliced GPU phase for the asked 0.75 s windows on the loop and wait for it."""
@@ -263,9 +297,17 @@ async def run_local_diarization(
 
     def _cpu() -> Dict[str, Any]:
         windows = assemble_windows(starts, vectors, BATCH_WINDOW_SCALES)
-        result = diarize_features(Features(segmentation, windows, duration_s, embed075=embed075),
-                                  num_speakers=num_speakers, min_speakers=min_speakers, max_speakers=max_speakers,
-                                  params=params)
+        features = Features(segmentation, windows, duration_s, embed075=embed075)
+        if memo is not None and memo.light:  # a light step asks for no number of speakers
+            result = diarize_tail(features, memo.sort.result, params)
+        else:
+            busy = time.thread_time()
+            result = diarize_features(features, num_speakers=num_speakers, min_speakers=min_speakers,
+                                      max_speakers=max_speakers, params=params)
+            if memo is not None:
+                memo.sort.full_at_s, memo.sort.full_cost_s = duration_s, time.thread_time() - busy
+        if memo is not None:
+            memo.sort.result = result
         return result_to_diarization_payload(result, round(duration_s * 1000), num_speakers=num_speakers,
                                               min_speakers=min_speakers, max_speakers=max_speakers,
                                               started=started)
@@ -387,13 +429,14 @@ def _warmup_local_diarization() -> None:
     """Batch diarization: the FP16 ReDimNet copy with its three window shapes and the numba Viterbi (compiled or
     loaded from its cache); a failure only logs, the first request then pays it."""
 
-    from .genesis_whisper_server_local_diarization import viterbi_nb
+    from .genesis_whisper_server_local_diarization import OWN_TREE_MIN_WINDOWS, ahc, viterbi_nb
 
     try:
         lengths = [int(round(length_s * SAMPLE_RATE)) for length_s, _ in BATCH_WINDOW_SCALES.values()]
         if prepare_diarization_half(lengths):
             print("[WARMUP-SEG] ReDimNet FP16 fuer die Diarisierungsfenster ist bereit.", file=sys.stderr)
         viterbi_nb(np.zeros((4, 2), np.float32), 1.0)
+        ahc(np.ones((OWN_TREE_MIN_WINDOWS, 2), np.float32), 1.0)
     except Exception as exc:
         print(f"[WARMUP-SEG] Diarisierung nicht vorgewaermt: {exc}", file=sys.stderr)
 

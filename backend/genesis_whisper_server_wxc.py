@@ -22,14 +22,18 @@ import re
 import sys
 import threading
 import unicodedata
+from bisect import bisect_left, bisect_right
+from itertools import accumulate
+from operator import itemgetter
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Iterable, Mapping, NamedTuple, Sequence
 
 import numpy as np
 import torch
 
 from .genesis_whisper_server_debug import describe_error
 from .genesis_whisper_server_gpu import shared_gpu_lease
+from . import genesis_whisper_server_session as session_memory
 from .genesis_whisper_server_turn_gate import clean_segment_text
 from .genesis_whisper_server_vid import EmbeddedVoiceWindow, VoiceWindow, embed_voice_windows, resolve_local_device
 
@@ -128,17 +132,40 @@ def silero_frame_probs(audio: np.ndarray) -> np.ndarray:
     if n_frames == 0:
         return np.empty(0, dtype=np.float32)
 
-    n_streams = max(1, (n_frames + SILERO_STREAM_FRAMES - 1) // SILERO_STREAM_FRAMES)
-    padded_frames = n_streams * SILERO_STREAM_FRAMES
-    padded = np.zeros(padded_frames * SILERO_WINDOW, dtype=np.float32)
+    memo = session_memory.current()
+    if memo is not None:
+        # A growing recording: complete rows stay, the row still being filled runs again from its start.
+        complete = n_frames // SILERO_STREAM_FRAMES
+        rows, new = memo.grid("silero", range(complete))
+        first = complete - len(new)  # rows are only ever missing at the end
+        fresh = _silero_streams(model, samples[first * SILERO_STREAM_FRAMES * SILERO_WINDOW :],
+                                n_frames - first * SILERO_STREAM_FRAMES)
+        whole = fresh[: (complete - first) * SILERO_STREAM_FRAMES].reshape(-1, SILERO_STREAM_FRAMES)
+        rows.put(new, whole)
+        return np.concatenate([*(part.reshape(-1) for part in rows.get(slice(0, complete))), fresh[whole.size :]])
+    return _silero_streams(model, samples, n_frames)
+
+
+def _silero_streams(model: Any, samples: np.ndarray, n_frames: int) -> np.ndarray:
+    """Probabilities of the first ``n_frames`` frames of ``samples``, cut into streams from its start."""
+
+    if n_frames == 0:
+        return np.empty(0, dtype=np.float32)
+    n_streams = (n_frames + SILERO_STREAM_FRAMES - 1) // SILERO_STREAM_FRAMES
+    padded = np.zeros(n_streams * SILERO_STREAM_FRAMES * SILERO_WINDOW, dtype=np.float32)
     padded[: n_frames * SILERO_WINDOW] = samples[: n_frames * SILERO_WINDOW]
     streams = torch.from_numpy(padded).reshape(n_streams, SILERO_STREAM_FRAMES * SILERO_WINDOW)
+    return _silero_rows(model, streams, n_frames if n_streams == 1 else SILERO_STREAM_FRAMES).reshape(-1)[:n_frames]
 
-    probs = np.empty((n_streams, SILERO_STREAM_FRAMES), dtype=np.float32)
-    # Silero is causal, so one stream (a live section, any clip up to ~33 s)
-    # stops at its last real frame instead of stepping through the zero padding;
-    # the returned values are the same.
-    steps = n_frames if n_streams == 1 else SILERO_STREAM_FRAMES
+
+def _silero_rows(model: Any, streams: torch.Tensor, steps: int) -> np.ndarray:
+    """Probabilities (rows x SILERO_STREAM_FRAMES) of independent streams, stepped as one batch.
+
+    Silero is causal, so one stream (a live section, any clip up to ~33 s) stops at its last real frame
+    (``steps``) instead of stepping through the zero padding; the returned values are the same.
+    """
+
+    probs = np.zeros((len(streams), SILERO_STREAM_FRAMES), dtype=np.float32)
     # The one Silero model carries recurrent state per stream row between calls.
     # Two long requests run this on different asyncio.to_thread workers, so one
     # pass at a time: interleaved steps would corrupt each other's state (or
@@ -153,7 +180,7 @@ def silero_frame_probs(audio: np.ndarray) -> np.ndarray:
                     probs[:, frame_index] = out.reshape(-1).cpu().numpy()
         finally:
             model.reset_states()
-    return probs.reshape(-1)[:n_frames]
+    return probs
 
 
 def speech_regions_from_probs(probs: np.ndarray) -> list[tuple[float, float]]:
@@ -200,16 +227,25 @@ def build_superchunks(regions: Sequence[tuple[float, float]]) -> list[tuple[floa
     return [(a, b) for a, b in chunks]
 
 
-def _language_at(moment: float, language_spans: Sequence[tuple[float, float, str]]) -> str:
-    """Language of the span covering ``moment``, else of the nearest span (as words find their speaker)."""
+def _span_finder(starts: Sequence[float], ends: Iterable[float]) -> Callable[[float], int]:
+    """moment -> index of the first span (in order of their starts) it lies in, else of the nearest one.
 
-    for start, end, language in language_spans:
-        if start <= moment <= end:
-            return language
-    return min(
-        language_spans,
-        key=lambda span: (span[0] - moment) if moment < span[0] else (moment - span[1]),
-    )[2]
+    Runs with every piece of a growing recording, so it must not compare every moment with every span.
+    """
+
+    # The latest end up to each span: its first value from a moment on belongs to the first span that reaches it.
+    reach = list(accumulate(ends, max))
+
+    def find(moment: float) -> int:
+        begun = bisect_right(starts, moment)
+        index = bisect_left(reach, moment, 0, begun)
+        if index == begun:  # in none: the nearest of the last one before and the next one after
+            before = moment - reach[begun - 1] if begun else float("inf")
+            after = starts[begun] - moment if begun < len(starts) else float("inf")
+            index = bisect_left(reach, reach[begun - 1]) if begun and before <= after else begun
+        return index
+
+    return find
 
 
 def _absorb_language_slivers(pieces: list[list[Any]]) -> list[list[Any]]:
@@ -288,17 +324,17 @@ def build_language_superchunks(
     if not spans:
         chunks = build_superchunks(regions)
         return chunks, []
+    find = _span_finder([start for start, _, _ in spans], [end for _, end, _ in spans])
+    points = sorted({point for start, end, _ in spans for point in (start, end)})
     pieces: list[list[Any]] = []
     for region_start, region_end in regions:
-        cuts = sorted(
-            {region_start, region_end}
-            | {point for start, end, _ in spans for point in (start, end) if region_start < point < region_end}
-        )
+        inside = points[bisect_right(points, region_start) : bisect_left(points, region_end)]
+        cuts = [region_start, *inside, region_end]
         region_pieces: list[list[Any]] = []
         for start, end in zip(cuts, cuts[1:]):
             if end <= start:
                 continue
-            language = _language_at((start + end) / 2.0, spans)
+            language = spans[find((start + end) / 2.0)][2]
             if region_pieces and region_pieces[-1][2] == language:
                 region_pieces[-1][1] = end
             else:
@@ -675,6 +711,14 @@ def _chunk_words(
     return words
 
 
+class MeasuredWords(NamedTuple):
+    """The GPU part of the alignment of one chunk, whoever owns its words."""
+
+    tokens: list[str]
+    times: list[tuple[float, float] | None]  # None where MMS_FA has none, see _chunk_words
+    complete: bool  # False: the alignment failed, another try may have times
+
+
 def align_chunk_slice(
     indices: Sequence[int],
     audio: np.ndarray,
@@ -686,17 +730,46 @@ def align_chunk_slice(
     """Align only the chunks in ``indices``; the GPU unit of the sliced driver. Every spoken token of the texts comes
     back as a word; the ones MMS_FA cannot measure are marked ``estimated`` (see ``_chunk_words``).
 
-    ``allow_download`` False (the live speaker_turns path) raises instead of
-    fetching a missing MMS_FA checkpoint under the GPU lock.
-
     Seam ownership only needs the neighbouring chunk boundaries, so any subset
     of chunks can be aligned independently and the per-slice word lists simply
-    concatenate in chunk order. Holds the cross-container GPU lease like every
-    other CUDA phase, so another colocated GPU process never runs next to MMS_FA.
+    concatenate in chunk order.
+    """
+
+    return owned_words(indices, measure_word_times(indices, audio, chunks, texts, allow_download), chunks, bounds)
+
+
+def owned_words(
+    indices: Sequence[int],
+    measured: Sequence[MeasuredWords],
+    chunks: Sequence[tuple[float, float]],
+    bounds: Sequence[float],
+) -> list[dict[str, Any]]:
+    """The words of the chunks in ``indices``, each only from the chunk that owns it (CPU part of the alignment)."""
+
+    return [
+        word
+        for index, item in zip(indices, measured)
+        for word in _chunk_words(item.tokens, item.times, chunks[index], (bounds[index], bounds[index + 1]))
+    ]
+
+
+def measure_word_times(
+    indices: Sequence[int],
+    audio: np.ndarray,
+    chunks: Sequence[tuple[float, float]],
+    texts: Sequence[str],
+    allow_download: bool = True,
+) -> list[MeasuredWords]:
+    """The spoken tokens of the chunks in ``indices`` with the times MMS_FA measures for them.
+
+    ``allow_download`` False (the live speaker_turns path) raises instead of
+    fetching a missing MMS_FA checkpoint under the GPU lock. Holds the
+    cross-container GPU lease like every other CUDA phase, so another
+    colocated GPU process never runs next to MMS_FA.
     """
 
     total_s = len(audio) / SAMPLE_RATE
-    words: list[dict[str, Any]] = []
+    measured: list[MeasuredWords] = []
     with shared_gpu_lease():
         components = _load_mms() if allow_download else _load_mms(allow_download=False)
         model, tokenizer, aligner = components["model"], components["tokenizer"], components["aligner"]
@@ -707,6 +780,7 @@ def align_chunk_slice(
             (a, b), text = chunks[index], texts[index]
             tokens = [token for token in clean_segment_text(text).split() if _is_spoken(token)]
             times: list[tuple[float, float] | None] = [None] * len(tokens)
+            complete = True
             letters = {position: norm for position, norm in enumerate(map(_normalize_word, tokens)) if norm}
             if letters:
                 pa = max(0.0, a - CHUNK_PAD_S)
@@ -722,14 +796,14 @@ def align_chunk_slice(
                     spans = aligner(emission[0], tokenizer(list(letters.values())))
                 except Exception as exc:  # alignment must never kill the request
                     print(f"[WARNUNG-WXC] Alignment von Chunk {index} fehlgeschlagen: {describe_error(exc)}", file=sys.stderr)
-                    spans = []
+                    spans, complete = [], False
                 for position, span in zip(letters, spans):
                     times[position] = (
                         pa + span[0].start * ratio / SAMPLE_RATE,
                         pa + span[-1].end * ratio / SAMPLE_RATE,
                     )
-            words.extend(_chunk_words(tokens, times, (a, b), (bounds[index], bounds[index + 1])))
-    return words
+            measured.append(MeasuredWords(tokens, times, complete))
+    return measured
 
 
 # ---------------------------------------------------------------------------
@@ -740,40 +814,31 @@ def assign_words_to_turns(
     words: Sequence[Mapping[str, Any]],
     gated_turns: Sequence[Mapping[str, Any]],
 ) -> None:
-    turns = [
-        {
-            "a": float(turn["start_ms"]) / 1000.0,
-            "b": float(turn["end_ms"]) / 1000.0,
-            "spk": str(turn["speaker_id"]),
-        }
-        for turn in gated_turns
-    ]
+    """Give every word the speaker of the first turn its middle lies in, else of the nearest turn."""
+
+    turns = sorted(
+        ((float(turn["start_ms"]) / 1000.0, float(turn["end_ms"]) / 1000.0, str(turn["speaker_id"])) for turn in gated_turns),
+        key=itemgetter(0),
+    )
+    find = _span_finder([start for start, _, _ in turns], [end for _, end, _ in turns])
     for word in words:
-        mid = (word["t0"] + word["t1"]) / 2.0
-        speaker = None
-        for turn in turns:
-            if turn["a"] <= mid <= turn["b"]:
-                speaker = turn["spk"]
-                break
-        if speaker is None and turns:
-            speaker = min(
-                turns,
-                key=lambda t: (t["a"] - mid) if mid < t["a"] else (mid - t["b"]),
-            )["spk"]
-        word["speaker"] = speaker or "UNKNOWN"
+        word["speaker"] = (turns[find((word["t0"] + word["t1"]) / 2.0)][2] if turns else "") or "UNKNOWN"
 
 
 def words_to_sentences(
     words: Sequence[Mapping[str, Any]],
     overlaps: Sequence[Mapping[str, Any]],
 ) -> list[dict[str, Any]]:
-    overlap_spans = [
+    overlap_spans = sorted(
         (float(o.get("start_ms", 0)) / 1000.0, float(o.get("end_ms", 0)) / 1000.0)
         for o in overlaps
-    ]
+    )
+    overlap_starts = [start for start, _ in overlap_spans]
+    overlap_reach = list(accumulate((end for _, end in overlap_spans), max))
 
     def in_overlap(a: float, b: float) -> bool:
-        return any(oa < b and ob > a for oa, ob in overlap_spans)
+        begun = bisect_left(overlap_starts, b)  # the ones that start before b
+        return begun > 0 and overlap_reach[begun - 1] > a
 
     sentences: list[dict[str, Any]] = []
     current: dict[str, Any] | None = None

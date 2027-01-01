@@ -1,6 +1,9 @@
 import unittest
+from unittest import mock
 
 import numpy as np
+from scipy.cluster.hierarchy import linkage
+from scipy.spatial.distance import pdist, squareform
 
 from backend import genesis_whisper_server_local_diarization as ld
 from backend.genesis_whisper_server_vid import VoiceWindow, _prepare_waveform_batch
@@ -73,6 +76,139 @@ class ViterbiTests(unittest.TestCase):
     def test_free_switch_frames_after_pauses(self) -> None:
         sm = np.array([1, 1, 0, 0, 0, 1, 0, 1], bool)
         self.assertEqual(ld.free_switch_frames(sm, 3).tolist(), [False] * 5 + [True, False, False])
+
+
+class GrowingRecordingTests(unittest.TestCase):
+    """``diarize_tail``: the view of a running recording between two full sorts."""
+
+    # Voice 2 is silent from 60 s to 262 s, voice 3 comes in at 231 s.
+    SCHEDULE = ([(0.5, 20.0, 0), (20.5, 40.0, 1), (40.5, 60.0, 2)]
+                + [(60.5 + 20 * i, 80.0 + 20 * i, i % 2) for i in range(8)]
+                + [(221.0, 230.5, 1), (231.0, 245.0, 3), (245.5, 262.0, 1), (262.5, 275.0, 2), (275.5, 290.0, 0)])
+    PARAMS = {"tail_s": 90.0, "sel075_margin": 5.0}  # every 0.75 s window counts as unsure, so all are asked for
+
+    def setUp(self) -> None:
+        whole = _synthetic(self.SCHEDULE, 290.0)
+        self.vectors = {round(s, 3): v for s, v in zip(whole.windows["s0.75"][0], whole.windows["s0.75"][2])}
+        self.asked: list[float] = []
+
+    def features(self, until: float) -> ld.Features:
+        feats = _synthetic([(a, min(b, until), s) for a, b, s in self.SCHEDULE if a < until], until)
+
+        def embed075(starts):
+            # Start seconds of the recording, not of the part that is being sorted: others are not in the table.
+            self.asked += list(starts)
+            return np.array([self.vectors[round(float(s), 3)] for s in starts], np.float32).reshape(-1, 192)
+
+        feats.embed075 = embed075
+        return feats
+
+    def heard(self, result, at: float) -> int:
+        return int(result.primary[int(at / ld.GRID_S)])
+
+    def test_the_tail_goes_on_where_the_last_answer_stopped(self) -> None:
+        last = ld.diarize_features(self.features(210.0))
+        self.assertEqual(len(last.centroids), 3)
+        names = [self.heard(last, at) for at in (10.0, 30.0, 50.0)]
+        self.asked.clear()
+        for until in (220.0, 230.0, 240.0, 250.0, 262.0, 270.0, 280.0, 290.0):
+            now = ld.diarize_tail(self.features(until), last, self.PARAMS)
+            self.assertEqual(len(now.primary), ld.grid_frames(until))
+            self.assertEqual([self.heard(now, at) for at in (10.0, 30.0, 50.0)], names, until)
+            seam = int((int(until - 90.0) + 10.0) / ld.GRID_S)
+            np.testing.assert_array_equal(now.primary[:seam], last.primary[:seam])
+            last = now
+        self.assertTrue(self.asked and min(self.asked) >= 130.0)
+        full = ld.diarize_features(self.features(290.0), params=self.PARAMS)
+        self.assertEqual(last.active.shape[1], full.active.shape[1])
+        both = (last.primary >= 0) & (full.primary >= 0)
+        pairs = np.zeros((4, 4))
+        np.add.at(pairs, (last.primary[both], full.primary[both]), 1)
+        self.assertGreater(pairs.max(1).sum() / both.sum(), 0.995)
+        self.assertEqual(self.heard(last, 270.0), names[2])  # back after 200 s, far outside the tail
+
+    def test_a_new_voice_is_found_without_a_full_sort(self) -> None:
+        last = ld.diarize_features(self.features(230.0))
+        now = ld.diarize_tail(self.features(240.0), last, self.PARAMS)
+        self.assertEqual(now.active.shape[1], 4)
+        self.assertNotIn(self.heard(now, 236.0), [self.heard(now, at) for at in (10.0, 30.0, 50.0)])
+
+    def test_a_sound_after_a_long_pause_makes_no_new_voice(self) -> None:
+        last = ld.diarize_features(self.features(60.0))
+        last = ld.diarize_tail(_synthetic(self.SCHEDULE[:3], 150.0), last, self.PARAMS)
+        until = 200.0
+        feats = _synthetic([s for s in self.SCHEDULE if s[1] <= 60.0] + [(198.0, 198.6, 0)], until)
+        for name, (st, en, X) in feats.windows.items():
+            keep = st < 60.0
+            feats.windows[name] = (st[keep], en[keep], X[keep])
+        now = ld.diarize_tail(feats, last, self.PARAMS)
+        self.assertEqual(now.active.shape[1], 3)
+        self.assertEqual(self.heard(now, 198.3), self.heard(last, 50.0))
+        np.testing.assert_array_equal(now.centroids, last.centroids)  # a sound is no print of a voice
+        last.active[:, self.heard(last, 50.0)] = False  # nor of one that little is known of
+        now = ld.diarize_tail(feats, last, self.PARAMS)
+        self.assertTrue(now.centroids.any(1).all())
+
+    def test_a_pause_longer_than_the_tail_keeps_the_voices(self) -> None:
+        last = ld.diarize_features(self.features(60.0))
+        last = ld.diarize_tail(_synthetic(self.SCHEDULE[:3], 170.0), last, self.PARAMS)
+        now = ld.diarize_tail(_synthetic(self.SCHEDULE[:3], 180.0), last, self.PARAMS)
+        np.testing.assert_array_equal(now.centroids, last.centroids)
+        np.testing.assert_array_equal(now.primary[:len(last.primary)], last.primary)
+        self.assertEqual(int((now.primary[len(last.primary):] >= 0).sum()), 0)
+
+    def test_a_new_voice_does_not_take_the_number_of_a_silent_one(self) -> None:
+        last = ld.diarize_features(self.features(232.0))
+        silent = self.heard(last, 50.0)
+        # The first second of the new voice was too short to be told from the others: it went to the silent one.
+        first = slice(int(231.0 / ld.GRID_S), None)
+        last.primary[first], last.active[first] = silent, False
+        last.active[first, silent] = True
+        now = ld.diarize_tail(self.features(245.0), last, self.PARAMS)
+        self.assertEqual(now.active.shape[1], 4)
+        self.assertNotIn(self.heard(now, 238.0), [self.heard(now, at) for at in (10.0, 30.0, 50.0)])
+        np.testing.assert_array_equal(now.centroids[self.heard(now, 50.0)], last.centroids[silent])
+
+    def test_a_known_voice_is_told_from_one_short_sentence(self) -> None:
+        def features(until):
+            return _synthetic([s for s in schedule if s[1] <= until], until)
+
+        schedule = self.SCHEDULE[:3] + [(60.5, 80.0, 0), (80.5, 100.0, 1), (100.5, 120.0, 0), (120.5, 140.0, 1),
+                                        (140.5, 142.1, 2), (142.6, 150.0, 0)]
+        last = ld.diarize_features(features(140.0))
+        now = ld.diarize_tail(features(150.0), last, {"tail_s": 60.0})  # the voice has nothing else in the tail
+        self.assertEqual(now.active.shape[1], 3)
+        self.assertEqual(self.heard(now, 141.3), self.heard(last, 50.0))
+
+    def test_a_voice_that_sounds_different_keeps_its_number(self) -> None:
+        last = ld.diarize_features(self.features(210.0))
+        voice = self.heard(last, 190.0)
+        last.centroids[voice] = _voice(77)
+        now = ld.diarize_tail(self.features(220.0), last, self.PARAMS)
+        self.assertEqual(now.active.shape[1], 3)
+        self.assertEqual(self.heard(now, 190.0), voice)
+        self.assertEqual(self.heard(now, 170.0 if self.heard(last, 170.0) == voice else 150.0), voice)
+
+    def test_a_voice_keeps_the_print_of_where_it_spoke_most(self) -> None:
+        """A few of its sentences in the tail, perhaps with a newcomer's among them, are no better print of a voice."""
+
+        last = ld.diarize_features(self.features(240.0))
+        newcomer = self.heard(last, 236.0)
+        known = [self.heard(last, at) for at in (10.0, 30.0, 50.0)]
+        now = ld.diarize_tail(self.features(262.0), last, {**self.PARAMS, "tail_s": 60.0})
+        np.testing.assert_array_equal(now.centroids[known], last.centroids[known])
+        self.assertEqual(self.heard(now, 243.0), newcomer)
+        self.assertGreater(float(np.abs(now.centroids[newcomer] - last.centroids[newcomer]).max()), 1e-4)
+        last.centroids[known[1]] = 0.0  # never enough speech for a print until now
+        now = ld.diarize_tail(self.features(262.0), last, {**self.PARAMS, "tail_s": 60.0})
+        self.assertTrue(now.centroids[self.heard(now, 255.0)].any())
+
+    def test_a_long_piece_leaves_no_hole(self) -> None:
+        last = ld.diarize_features(self.features(60.0))
+        now = ld.diarize_tail(self.features(262.0), last, self.PARAMS)
+        for a, b, speaker in self.SCHEDULE[:-2]:
+            self.assertGreaterEqual(self.heard(now, (a + b) / 2), 0)
+        self.assertEqual(now.active.shape[1], 4)
 
 
 class AuditTests(unittest.TestCase):
@@ -384,6 +520,97 @@ def _viterbi_loop_free_frames(sm, pause_frames):
                 free[t] = True
             run = 0
     return free
+
+
+class LongRecordingTests(unittest.TestCase):
+    """What was rebuilt for recordings of hours gives the same values as scipy and the plain loops."""
+
+    def test_the_own_tree_is_scipys_tree(self) -> None:
+        rng = np.random.default_rng(4)
+        for n in (2, 3, 60, 600):
+            for points in (rng.standard_normal((n, 4)), rng.integers(0, 3, (n, 4)), np.zeros((n, 4))):  # fewer and fewer
+                distances = pdist(points, "sqeuclidean")  # different distances
+                np.testing.assert_array_equal(ld._average_tree_nb(squareform(distances)), linkage(distances, "average"))
+
+    def test_many_windows_are_grouped_as_few_are(self) -> None:
+        rng = np.random.default_rng(6)
+        X = (np.stack([_voice(k) for k in range(5)])[rng.integers(0, 5, 1200)] + 0.06 * rng.standard_normal((1200, 192))).astype(np.float32)
+        scipys = linkage(X.astype(np.float64), "average", "cosine")
+        with mock.patch.object(ld, "linkage", side_effect=AssertionError("scipy must not be asked")):
+            np.testing.assert_allclose(ld._cosine_tree(X), scipys, rtol=0, atol=1e-12)
+            groups, five = ld.ahc(X, 0.5), ld.ahc_k(X, 5)
+        # The chain of neighbours comes to an end only when both ways between two windows are equally long, whatever
+        # the last bits of the product are (they depend on the number of threads).
+        clip = np.clip
+        with (
+            mock.patch.object(ld, "_average_tree_nb") as tree,
+            mock.patch.object(ld.np, "clip", lambda values, *limits: clip(values, *limits) + 1e-12 * rng.random(values.shape)),
+        ):
+            ld._cosine_tree(X)
+        np.testing.assert_array_equal(tree.call_args[0][0], tree.call_args[0][0].T)
+        # a vector that is no number is an error, as it always was
+        with self.assertRaises(ValueError):
+            ld._cosine_tree(np.where(np.arange(1200)[:, None] == 700, np.nan, X))
+        # counter-check: below the limit, and when numba fails, scipy does it
+        with mock.patch.object(ld, "OWN_TREE_MIN_WINDOWS", 1201):
+            np.testing.assert_array_equal(ld._cosine_tree(X), scipys)
+            np.testing.assert_array_equal(ld.ahc(X, 0.5), groups)
+            np.testing.assert_array_equal(ld.ahc_k(X, 5), five)
+        with mock.patch.object(ld, "_average_tree_nb", side_effect=RuntimeError("no cache")) as broken:
+            np.testing.assert_array_equal(ld._cosine_tree(X), scipys)
+            np.testing.assert_array_equal(ld._cosine_tree(X), scipys)
+            broken.assert_called_once()
+
+    def test_window_sums_equal_one_addition_after_the_other(self) -> None:
+        rng = np.random.default_rng(8)
+        n, windows = 70000, {}
+        for scale, (length, hop) in ld.BATCH_WINDOW_SCALES.items():
+            start = np.arange(0.0, n * ld.GRID_S - length, hop)
+            start = start[rng.random(len(start)) < 0.8]
+            windows[scale] = (start, start + length, ld.unit(rng.standard_normal((len(start), 192)).astype(np.float32)))
+        none = np.zeros(n, bool)
+        for final in (False, True):
+            s = ld._State(n=n, sm=none, count=none, info=None, windows=windows, free=none, p=dict(ld.DEFAULT_PARAMS))
+            sums, weight, lengths = ld._frame_sums(s, final)
+            self.assertGreater(len(sums), 2 * 4096)
+            lo, hi, w, X = [], [], [], []
+            for scale, share in ld._scale_weights(s.p, final):
+                if share > 0:
+                    a, b = ld.window_frames(*windows[scale][:2], n)
+                    half = np.maximum(1, ((b - a) * s.p["core"]).astype(int) // 2)
+                    lo.append(np.maximum(0, (a + b) // 2 - half)), hi.append(np.minimum(n, (a + b) // 2 + half))
+                    w.append(np.full(len(a), float(share))), X.append(windows[scale][2].astype(np.float64))
+            lo, hi, w, X = (np.concatenate(part) for part in (lo, hi, w, X))
+            edges = np.unique(np.concatenate([[0, n], lo, hi]))
+            steps, count = np.zeros((len(edges), 192)), np.zeros(len(edges))
+            for sign, edge in ((1.0, lo), (-1.0, hi)):
+                np.add.at(steps, np.searchsorted(edges, edge), sign * w[:, None] * X)
+                np.add.at(count, np.searchsorted(edges, edge), sign * w)
+            np.testing.assert_array_equal(sums, np.cumsum(steps, 0)[:-1])
+            np.testing.assert_allclose(weight, np.cumsum(count)[:-1], atol=1e-9)
+            np.testing.assert_array_equal(lengths, np.diff(edges))
+
+    def test_overlaps_equal_the_loop_over_every_frame(self) -> None:
+        rng = np.random.default_rng(9)
+        for speakers, n, overlaps in ((3, 4000, True), (2, 60, True), (1, 40, False), (1, 1, False)):
+            active = np.repeat(rng.random((n, speakers)) < 0.45, rng.integers(1, 4, n), axis=0)[:n]
+            primary = np.where(active.any(1), active.argmax(1), -1).astype(np.int32)
+            result = ld.DiarizationResult(active, primary, np.zeros((speakers, 192), np.float32), {})
+            payload = ld.validate_diarization_payload(ld.result_to_diarization_payload(result, n * ld.GRID_MS))
+            frames = [[] for _ in range(n)]
+            for item in payload["diarization"]:
+                for t in range(item["start_ms"] // ld.GRID_MS, item["end_ms"] // ld.GRID_MS):
+                    frames[t].append(item["speaker_id"])
+            expected = []
+            for t, ids in enumerate(sorted(ids) for ids in frames):
+                if len(ids) < 2:
+                    continue
+                if expected and expected[-1]["end_ms"] == t * ld.GRID_MS and expected[-1]["speaker_ids"] == ids:
+                    expected[-1]["end_ms"] += ld.GRID_MS
+                else:
+                    expected.append({"start_ms": t * ld.GRID_MS, "end_ms": (t + 1) * ld.GRID_MS, "speaker_ids": ids})
+            self.assertEqual(payload["overlaps"], expected)
+            self.assertEqual(bool(expected), overlaps)
 
 
 class V5FastTests(unittest.TestCase):

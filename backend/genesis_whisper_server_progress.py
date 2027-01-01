@@ -97,6 +97,7 @@ class ProgressEntry:
         self.phases: Tuple[str, ...] = DEFAULT_PHASES
         self.started = now
         self.audio_seconds: Optional[float] = None
+        self.new_seconds: Optional[float] = None  # a piece of a growing recording: the part this request works on
         self.phase_index = 0
         self.phase_started = now
         self.phase_waited = 0.0
@@ -176,9 +177,10 @@ class ProgressRegistry:
             entry.phases = MODE_PHASES.get(mode, DEFAULT_PHASES)
             entry.phase_index = entry.phases.index(current) if current in entry.phases else 0
 
-    def set_audio_seconds(self, entry: ProgressEntry, seconds: float) -> None:
+    def set_audio_seconds(self, entry: ProgressEntry, seconds: float, new_seconds: Optional[float] = None) -> None:
         with self._lock:
             entry.audio_seconds = max(0.0, float(seconds))
+            entry.new_seconds = new_seconds
 
     def _close_phase(self, entry: ProgressEntry, now: float) -> None:
         if entry.waiting_since is not None:
@@ -261,8 +263,8 @@ class ProgressRegistry:
 
     def _learn(self, entry: ProgressEntry) -> None:
         audio = entry.audio_seconds or 0.0
-        if audio < LEARN_MIN_AUDIO_S:
-            return
+        if audio < LEARN_MIN_AUDIO_S or entry.new_seconds is not None:
+            return  # a piece of a growing recording costs something else than a file of its length
         for phase, seconds in entry.active_s.items():
             if phase == "upload" or seconds <= 0:
                 continue  # upload speed is the client's network, not this server
@@ -300,7 +302,7 @@ class ProgressRegistry:
             phase = entry.phase
             phase_waited = entry.phase_waited + (now - entry.waiting_since if entry.waiting_since is not None else 0.0)
             phase_active = max(0.0, end - entry.phase_started - phase_waited) if entry.finished_at is None else 0.0
-            audio = entry.audio_seconds
+            audio = entry.audio_seconds if entry.new_seconds is None else entry.new_seconds
             expected = {name: self.rates.get(name, 1.0) for name in entry.phases}
             weight_sum = sum(expected.values()) or 1.0
             fraction: Optional[float] = (done / total) if (done is not None and total) else None
@@ -330,12 +332,12 @@ class ProgressRegistry:
                 "progress": round(progress, 4),
                 "elapsed_ms": round((end - entry.started) * 1000),
                 "eta_ms": eta_ms,
-                "audio_duration_ms": round(audio * 1000) if audio is not None else None,
+                "audio_duration_ms": round(entry.audio_seconds * 1000) if entry.audio_seconds is not None else None,
             }
 
     def _eta_ms(self, entry: ProgressEntry, expected: Dict[str, float], fraction: Optional[float],
                 phase_active: float, waiting: bool) -> Optional[int]:
-        audio = entry.audio_seconds
+        audio = entry.audio_seconds if entry.new_seconds is None else entry.new_seconds
         if waiting or not audio:
             return None
         phase = entry.phase

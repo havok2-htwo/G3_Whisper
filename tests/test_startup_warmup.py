@@ -4,6 +4,9 @@ happen at startup. Runs without a GPU: the ASR engine calls are mocked.
 import asyncio
 import contextlib
 import io
+import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -281,6 +284,20 @@ class SegmentationWarmupTests(unittest.TestCase):
             mock.patch.object(wxc, "silero_frame_probs", side_effect=RuntimeError("kaputt")),
         ):
             diarization_engine._warmup_speaker_turns_helpers()  # logs only
+
+
+class PackageEnvironmentTests(unittest.TestCase):
+    def test_numpy_never_looks_for_large_memory_pages(self) -> None:
+        """Read once, when numpy is imported: the package must set it first, and an explicit value wins."""
+
+        for given, expected in ((None, "0"), ("1", "1")):
+            env = {name: value for name, value in os.environ.items() if name != "NUMPY_MADVISE_HUGEPAGE"}
+            if given is not None:
+                env["NUMPY_MADVISE_HUGEPAGE"] = given
+            code = "import os, sys, backend; print('numpy' in sys.modules, os.environ['NUMPY_MADVISE_HUGEPAGE'])"
+            out = subprocess.run([sys.executable, "-c", code], cwd=Path(__file__).resolve().parents[1], env=env,
+                                 stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60, check=True)
+            self.assertEqual(out.stdout.split(), ["False", expected])
 
 
 if __name__ == "__main__":

@@ -74,6 +74,13 @@ class PriorityGpuLockTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(starts(log), ["i1", "i2", "b1", "b2"])
 
+    async def test_a_live_recording_goes_after_interactive_and_before_background_work(self) -> None:
+        log = await self._queue_behind_holder(
+            gpu.PriorityGpuLock(),
+            [("b1", gpu.BACKGROUND), ("l1", gpu.LIVE), ("i1", gpu.INTERACTIVE), ("l2", gpu.LIVE), ("i2", gpu.INTERACTIVE)],
+        )
+        self.assertEqual(starts(log), ["i1", "i2", "l1", "l2", "b1"])
+
     async def test_plain_asyncio_lock_is_fifo_counterproof(self) -> None:
         # Same queue on the old lock: the interactive waiter waits behind both background ones.
         log = await self._queue_behind_holder(
@@ -199,7 +206,7 @@ class _BatchPriorityCase(unittest.IsolatedAsyncioTestCase):
         chunks = [np.zeros(16000, dtype=np.float32) for _ in range(count)]
         for chunk in chunks:
             self.owners[id(chunk)] = owner
-        with gpu.gpu_class_scope(gpu.INTERACTIVE if gpu_class == gpu.INTERACTIVE else gpu.BACKGROUND):
+        with gpu.gpu_class_scope(gpu_class):
             # The task copies the context: the job takes the class of its request.
             return asyncio.create_task(self.manager.submit_job(chunks, owner, KEY))
 
@@ -222,11 +229,12 @@ class BatchPriorityTests(_BatchPriorityCase):
         await self.lock.acquire()
         live = self.submit("live", 1)
         bulk = self.submit("bulk", 6, gpu.BACKGROUND)
+        meeting = self.submit("meeting", 1, gpu.LIVE)
         await settle()
-        classes = {job.request_id: job.interactive for job in self.manager._jobs.values()}
-        self.assertEqual(classes, {"live": True, "bulk": False})
+        classes = {job.request_id: job.gpu_class for job in self.manager._jobs.values()}
+        self.assertEqual(classes, {"live": gpu.INTERACTIVE, "bulk": gpu.BACKGROUND, "meeting": gpu.LIVE})
         self.lock.release()
-        await asyncio.wait_for(asyncio.gather(live, bulk), timeout=5.0)
+        await asyncio.wait_for(asyncio.gather(live, bulk, meeting), timeout=5.0)
 
     async def test_interactive_jobs_are_planned_alone_and_batches_lock_in_their_class(self) -> None:
         await self.lock.acquire()
@@ -235,10 +243,19 @@ class BatchPriorityTests(_BatchPriorityCase):
         await settle()
         plan = self.manager._build_batch_plan(self.manager._get_limits())
         self.assertEqual({item.job.request_id for item in plan.items}, {"live"})
-        self.assertTrue(self.manager._plan_is_interactive(plan))
         self.lock.release()
         await asyncio.wait_for(asyncio.gather(live, bulk), timeout=5.0)
         self.assertEqual(self.batch_classes(), [(gpu.INTERACTIVE, ["live"]), (gpu.BACKGROUND, ["bulk"])])
+
+    async def test_every_class_gets_batches_of_its_own_in_order(self) -> None:
+        await self.lock.acquire()
+        jobs = [self.submit("bulk", 6, gpu.BACKGROUND), self.submit("meeting", 2, gpu.LIVE), self.submit("voice", 1),
+                self.submit("meeting-2", 1, gpu.LIVE)]
+        await settle()
+        self.lock.release()
+        await asyncio.wait_for(asyncio.gather(*jobs), timeout=5.0)
+        self.assertEqual(self.batch_classes(), [(gpu.INTERACTIVE, ["voice"]), (gpu.LIVE, ["meeting", "meeting-2"]),
+                                                (gpu.BACKGROUND, ["bulk"])])
 
     async def test_background_job_runs_through_without_interactive_load(self) -> None:
         bulk = self.submit("bulk", 40, gpu.BACKGROUND)
@@ -281,6 +298,33 @@ class BatchPriorityTests(_BatchPriorityCase):
             self.log,
         )
         self.assertEqual(self.batch_classes(), [(gpu.INTERACTIVE, ["live"]), (gpu.BACKGROUND, ["bulk"])])
+
+    async def test_the_wait_of_the_worker_moves_up_class_by_class(self) -> None:
+        await self.lock.acquire()
+        tasks = []
+        for name, gpu_class in (("bulk", gpu.BACKGROUND), ("meeting", gpu.LIVE), ("voice", gpu.INTERACTIVE)):
+            # Slices of other requests in the same class queue up, then a job of the next class comes in.
+            tasks.append(self.submit(name, 1, gpu_class))
+            await settle(20)
+            self.assertEqual(self.lock.waiting(gpu_class), 1, name)  # only the worker, it left the class before
+            tasks.append(asyncio.create_task(hold(self.lock, self.log, f"slice-{name}", gpu_class)))
+            await settle()
+        self.lock.release()
+        await asyncio.wait_for(asyncio.gather(*tasks), timeout=5.0)
+        order = [entry for entry in self.log if isinstance(entry, str) and entry.endswith("+") or entry[0] == "asr"]
+        self.assertEqual(order, [("asr", ["voice"]), "slice-voice+", "slice-meeting+", ("asr", ["meeting"]),
+                                 "slice-bulk+", ("asr", ["bulk"])], self.log)
+
+    async def test_a_long_job_waits_only_for_slots_of_its_own_and_earlier_classes(self) -> None:
+        self.set_slots(1)
+        await self.lock.acquire()
+        jobs = [self.submit(name, 6, gpu_class) for name, gpu_class in (
+            ("bulk", gpu.BACKGROUND), ("meeting", gpu.LIVE), ("meeting-2", gpu.LIVE), ("voice", gpu.INTERACTIVE))]
+        await settle()
+        self.assertEqual({self.manager._jobs[key].request_id for key in self.manager._waiting}, {"meeting-2"})
+        self.lock.release()
+        await asyncio.wait_for(asyncio.gather(*jobs), timeout=5.0)
+        self.assertEqual(self.batches(), [["voice"], ["meeting"], ["meeting-2"], ["bulk"]])
 
     async def test_interactive_long_job_does_not_wait_for_a_background_long_slot(self) -> None:
         self.set_slots(1)

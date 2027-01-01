@@ -8,6 +8,7 @@ from unittest import mock
 import numpy as np
 import torch
 
+from backend import genesis_whisper_server_v2 as v2
 from backend import genesis_whisper_server_wxc as wxc
 
 EVERYWHERE = (float("-inf"), float("inf"))
@@ -92,6 +93,85 @@ class SentenceTests(unittest.TestCase):
     def test_a_year_and_a_price_do(self) -> None:
         self.assertEqual(self.sentences(*"Das war 2026. Es kostet 4.500. Gut.".split()),
                          ["Das war 2026.", "Es kostet 4.500.", "Gut."])
+
+
+class SearchTests(unittest.TestCase):
+    """The searches give what comparing everything with everything gives (the loops they replaced)."""
+
+    def setUp(self) -> None:
+        self.rng = np.random.default_rng(5)
+
+    def spans(self, most, longest=12):
+        """Spans in order of their starts, on a coarse grid: equal starts, touching and nested ones are common."""
+
+        starts = np.sort(self.rng.integers(0, 40, size=self.rng.integers(0, most)))
+        return [(int(start) * 500, (int(start) + int(self.rng.integers(0, longest))) * 500) for start in starts]
+
+    def words(self):
+        at = self.rng.integers(-4, 100, size=30) * 250
+        return [{"t0": int(t) / 1000, "t1": (int(t) + int(self.rng.integers(0, 4)) * 250) / 1000, "word": "a"} for t in at]
+
+    def test_the_speaker_of_a_word(self) -> None:
+        for _ in range(400):
+            turns = [{"start_ms": a, "end_ms": b, "speaker_id": f"S{n}"} for n, (a, b) in enumerate(self.spans(9))]
+            words = self.words()
+            wxc.assign_words_to_turns(words, turns)
+            for word in words:
+                mid = (word["t0"] + word["t1"]) / 2
+                inside = [t for t in turns if t["start_ms"] / 1000 <= mid <= t["end_ms"] / 1000]
+                nearest = min(turns, default={"speaker_id": "UNKNOWN"}, key=lambda t: (
+                    t["start_ms"] / 1000 - mid if mid < t["start_ms"] / 1000 else mid - t["end_ms"] / 1000))
+                self.assertEqual(word["speaker"], (inside or [nearest])[0]["speaker_id"], (mid, turns))
+
+    def test_the_language_cuts_of_a_region(self) -> None:
+        for _ in range(400):
+            spans = [(a / 1000, b / 1000, "de" if n % 3 else "en") for n, (a, b) in enumerate(self.spans(9))]
+            edges = np.unique(self.rng.integers(0, 90, size=8))
+            regions = [(a / 4, b / 4) for a, b in zip(edges[0::2].tolist(), edges[1::2].tolist())]
+            chunks, languages = wxc.build_language_superchunks(regions, spans)
+            pieces = []
+            for start, end in regions:
+                points = sorted({start, end} | {p for a, b, _ in spans for p in (a, b) if start < p < end})
+                labelled = []
+                for a, b in zip(points, points[1:]):
+                    middle, order = (a + b) / 2, sorted(spans)
+                    inside = [s for s in order if s[0] <= middle <= s[1]]
+                    nearest = min(order, default=None, key=lambda s: s[0] - middle if middle < s[0] else middle - s[1])
+                    language = (inside or [nearest])[0]
+                    if language and labelled and labelled[-1][2] == language[2]:
+                        labelled[-1][1] = b
+                    elif language:
+                        labelled.append([a, b, language[2]])
+                pieces.extend(wxc._absorb_language_slivers(labelled))
+            pieces = wxc._absorb_short_language_runs(pieces)
+            if spans:
+                # the chunks join pieces of one language and nothing else
+                self.assertEqual([(a, l) for (a, _), l in zip(chunks, languages)],
+                                 [(a, l) for a, _, l in pieces if any(a == c for c, _ in chunks)])
+                for a, b, language in pieces:
+                    chunk = next(n for n, (c, d) in enumerate(chunks) if c <= a and b <= d)
+                    self.assertEqual(languages[chunk], language)
+            else:
+                self.assertEqual((chunks, languages), (wxc.build_superchunks(regions), []))
+
+    def test_a_sentence_in_an_overlap(self) -> None:
+        for _ in range(400):
+            overlaps = [{"start_ms": a, "end_ms": b} for a, b in self.spans(7, 4)]
+            words = [dict(word, speaker=f"S{n}") for n, word in enumerate(self.words())]  # every word its own sentence
+            sentences = wxc.words_to_sentences(words, overlaps)
+            self.assertEqual(len(sentences), len(words))
+            for word, sentence in zip(words, sentences):
+                expected = any(o["start_ms"] / 1000 < word["t1"] and o["end_ms"] / 1000 > word["t0"] for o in overlaps)
+                self.assertEqual(bool(sentence["overlap"]), expected, (word, overlaps))
+
+    def test_the_language_of_a_moment(self) -> None:
+        for _ in range(200):
+            edges = np.unique(self.rng.integers(0, 30, size=self.rng.integers(1, 8))) * 1.0
+            bounds = [float("-inf"), *edges.tolist(), float("inf")]
+            languages = [f"l{n}" for n in range(len(bounds) - 1)]
+            for moment in [*edges, *(self.rng.random(8) * 32 - 1)]:
+                expected = next(l for n, l in enumerate(languages) if bounds[n] < moment <= bounds[n + 1])
+                self.assertEqual(v2._chunk_language_at(float(moment), bounds, languages), expected, (moment, bounds))
 
 
 class AlignChunkTests(unittest.TestCase):

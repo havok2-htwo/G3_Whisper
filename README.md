@@ -682,6 +682,35 @@ VRAM one Cohere batch needs; raise it only on a GPU that is not shared with othe
   kernel state are reused instead of being rebuilt when `asyncio.to_thread` selects a
   different worker
 
+### Growing Recordings (`request.session`)
+
+A meeting that is still running can be sent piece by piece (mode `diarization` only, see
+[`diarization` with `session`](docs/API_DOCUMENTATION.md#diarization-with-session-a-recording-that-is-still-running)).
+The service keeps the audio and every model result of the recording in memory (`genesis_whisper_server_session.py`),
+keyed by the exact samples a model was given. Each piece runs the ordinary pipeline over everything so far and pays
+only for what is new. The answer to the last piece is the result one request over the whole recording gives, so a
+live view needs no second run at the end.
+
+- Between two full sorts of the voices only the last five minutes are sorted again (`diarize_tail`). A full sort
+  follows after a minute at the earliest, later when sorting takes long; the last piece always sorts everything.
+- GPU order: a recording that keeps pace with the clock has a class of its own (`LIVE`) between live requests and
+  files. Its slices are a quarter of the usual size: median 33 ms per lock hold, 99 % under 90 ms (RTX 3090). A backlog
+  that is sent faster than it was spoken waits with the files.
+- Cost, ten minutes with five voices on an RTX 3090, card seconds per minute of audio: one request 2.4, pieces of 60 s
+  2.3, pieces of 15 s 3.4. Short pieces cost more because the end of the recording is transcribed again with every one.
+- Everything is held in RAM, nothing on disk: about 320 MB per hour of recording, 4 GiB and 32 recordings at most. A
+  recording leaves the memory five minutes after its last piece, or after 30 minutes without a new one (five when
+  another one needs the room).
+- Several recordings share one Python process, so nothing that grows with a recording may hold it: long steps run in a
+  thread, and the sorting of hours of speech gives the GIL back (`_average_tree_nb`, `_frame_sums`). Two hours are sorted
+  in 12 s, and no other request waits longer than 0.12 s for it (with scipy's tree 58 s and 1.9 s, same machine and load).
+  For the same reason `backend/__init__.py` keeps numpy from looking for 2 MB memory pages on Linux.
+
+For changes to the pipeline: every GPU phase asks `session_memory.current()` for what is already known; without a
+session it is `None` and nothing changes. A new phase whose result depends on more than its own samples (the end of the
+recording, its neighbours, a setting) must put that into its key or stay out of the memory.
+`tests/test_meeting_session.py` compares both ways.
+
 ### Startup Warmup
 
 The configured ASR model is eager-loaded at startup and warmed with `testaudio/Testaudio_02.wav`

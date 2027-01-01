@@ -51,10 +51,12 @@ import numpy as np
 
 from .genesis_whisper_server_debug import describe_error
 from scipy.cluster.hierarchy import fcluster, linkage
+from scipy.sparse import csr_matrix
 
 
 SAMPLE_RATE = 16000
 GRID_S = 0.02  # output frame grid (s)
+OWN_TREE_MIN_WINDOWS = 1000  # ``_cosine_tree``: below (8 minutes of speech) scipy answers in milliseconds
 GRID_MS = 20
 LOCAL_DIARIZATION_MODEL_ID = "g3-whisper/seg3-redimnet2-v4"
 # Window scales: name -> (length s, hop s). The names are the research feature names.
@@ -102,6 +104,11 @@ DEFAULT_PARAMS: Dict[str, Any] = dict(
     sel075_margin=0.3,   # unsure: top-2 cluster score margin below this [b075_d]
     sel075_overlap=True,  # unsure: seg-3.0 overlap frames (count >= 2) [b075_ov]
     sel075_dilate_s=0.0,  # widen the unsure frames by this many seconds on both sides [b075_m]
+    # ---- a growing recording between two full sorts (``diarize_tail``); a full sort never reads these
+    tail_s=300.0,        # only the last seconds are sorted again
+    tail_margin_s=10.0,  # the tail's first seconds keep the last answer: the seg-3.0 chunks there miss what came before
+    tail_new_cos=0.6,    # a group of windows less similar than this to every known voice is a new voice
+    tail_share_s=5.0,    # shared speech with the last answer names a voice only from this length on
 )
 
 # V5 (before V5-fast): every 0.75 s window, no local-speaker vectors, the numpy loops. Use with ``half_embed=False``
@@ -178,17 +185,40 @@ def aggregate_frames(info: SegInfo, values: np.ndarray, n: int) -> np.ndarray:
 # Clustering helpers
 # ---------------------------------------------------------------------------
 
+def _cosine_tree(X: np.ndarray) -> np.ndarray:
+    """``linkage(X, "average", "cosine")``. Two hours of windows keep scipy busy for 15 s and, while it copies their
+    distances, every other request of this process waiting. Long recordings therefore take ``_average_tree_nb``."""
+
+    global _average_tree_nb
+    X = X.astype(np.float64)
+    if _average_tree_nb is not None and len(X) >= OWN_TREE_MIN_WINDOWS and np.isfinite(X).all():
+        U = X / np.maximum(np.linalg.norm(X, axis=1, keepdims=True), 1e-300)
+        D = np.empty((len(U), len(U)))
+        for a in range(0, len(U), 512):
+            rows = np.clip(1.0 - U[a:a + 512] @ U[a:].T, 0.0, 2.0)
+            square = rows[:, :512]
+            below = np.tril_indices(len(square), -1)
+            square[below] = square.T[below]  # the product differs in the last bit, and the chain could run in a circle
+            D[a:a + 512, a:], D[a + 512:, a:a + 512] = rows, rows[:, 512:].T
+        try:
+            return _average_tree_nb(D)
+        except Exception as exc:  # pragma: no cover - environment specific
+            print(f"[WARNUNG-DIAR] numba-Gruppierung nicht nutzbar, scipy stattdessen: {describe_error(exc)}", file=sys.stderr)
+            _average_tree_nb = None
+    return linkage(X, method="average", metric="cosine")
+
+
 def ahc(X: np.ndarray, thr: float) -> np.ndarray:
     if len(X) == 1:
         return np.zeros(1, int)
-    Z = linkage(X.astype(np.float64), method="average", metric="cosine")
+    Z = _cosine_tree(X)
     return fcluster(Z, t=thr, criterion="distance") - 1
 
 
 def ahc_k(X: np.ndarray, k: int) -> np.ndarray:
     if len(X) <= k:
         return np.arange(len(X))
-    Z = linkage(X.astype(np.float64), method="average", metric="cosine")
+    Z = _cosine_tree(X)
     return fcluster(Z, t=k, criterion="maxclust") - 1
 
 
@@ -267,8 +297,60 @@ try:  # numba ships with librosa (a server dependency); the numpy loop stays the
         for t in range(T - 1, 0, -1):
             path[t - 1] = bp[t, path[t]]
         return path
+
+    @_nb.njit(cache=True, nogil=True)
+    def _average_tree_nb(D):
+        # scipy's nearest-neighbour chain, step by step (the same tree, ties included), on the whole square of the
+        # distances: a row lies together in memory. ``D`` is used up.
+        n = len(D)
+        Z = np.empty((n - 1, 4))
+        size = np.ones(n, np.int64)
+        chain = np.empty(n, np.int64)
+        length = first = 0
+        for k in range(n - 1):
+            if length == 0:
+                while size[first] == 0:
+                    first += 1
+                chain[0] = first
+                length = 1
+            while True:
+                x = chain[length - 1]
+                y, least = -1, np.inf
+                if length > 1:  # the one before wins a tie, or the chain could run in a circle
+                    y = chain[length - 2]
+                    least = D[x, y]
+                for i in range(n):
+                    if D[x, i] < least and size[i] and i != x:
+                        y, least = i, D[x, i]
+                if length > 1 and y == chain[length - 2]:
+                    break
+                chain[length] = y
+                length += 1
+            length -= 2
+            if x > y:
+                x, y = y, x
+            nx, ny = size[x], size[y]
+            Z[k, 0], Z[k, 1], Z[k, 2] = x, y, least
+            size[x], size[y] = 0, nx + ny
+            for i in range(n):
+                if size[i] and i != y:
+                    D[y, i] = D[i, y] = (nx * D[x, i] + ny * D[y, i]) / (nx + ny)
+        Z = Z[np.argsort(Z[:, 2], kind="mergesort")]
+        root, count = np.arange(2 * n - 1), np.ones(2 * n - 1, np.int64)
+        for k in range(n - 1):
+            x, y = int(Z[k, 0]), int(Z[k, 1])
+            while root[x] != x:
+                root[x] = root[root[x]]
+                x = root[x]
+            while root[y] != y:
+                root[y] = root[root[y]]
+                y = root[y]
+            root[x] = root[y] = n + k
+            count[n + k] = count[x] + count[y]
+            Z[k, 0], Z[k, 1], Z[k, 3] = min(x, y), max(x, y), count[n + k]
+        return Z
 except Exception:  # pragma: no cover - numba missing or broken
-    _viterbi_nb = None
+    _viterbi_nb = _average_tree_nb = None
 
 
 def viterbi_nb(score: np.ndarray, penalty: float, free: Optional[np.ndarray] = None) -> np.ndarray:
@@ -474,11 +556,20 @@ def _frame_sums(s: _State, final: bool):
     edges = np.unique(np.concatenate([[0, n], lo, hi]))
     nseg = len(edges) - 1
     a, b = np.searchsorted(edges, lo), np.searchsorted(edges, hi)
-    D = np.zeros((nseg + 1, X.shape[1]))
-    np.add.at(D, a, w[:, None] * X)
-    np.add.at(D, b, -w[:, None] * X)
+    # Every window is added at its first edge and taken off at its last one. In blocks: one call over two hours holds
+    # the GIL for seconds, and no other request gets a word in.
+    edge, window = np.concatenate([a, b]), np.tile(np.arange(len(X)), 2)
+    order = np.argsort(edge, kind="stable")
+    sign, window, first = np.concatenate([w, -w])[order], window[order], np.searchsorted(edge[order], np.arange(nseg + 1))
+    F, before = np.empty((nseg, X.shape[1])), 0.0
+    for at in range(0, nseg, 4096):
+        end = min(nseg, at + 4096)
+        i, j = first[at], first[end]
+        steps = csr_matrix((sign[i:j], window[i:j], first[at:end + 1] - i), shape=(end - at, len(X))) @ X
+        steps[0] += before
+        F[at:end] = np.cumsum(steps, 0)
+        before = F[end - 1]
     dc = np.bincount(a, w, minlength=nseg + 1) - np.bincount(b, w, minlength=nseg + 1)
-    F = np.cumsum(D, 0)[:nseg]
     cseg = np.cumsum(dc)[:nseg]
     out = (F, cseg, np.diff(edges))
     cache[key] = out
@@ -891,8 +982,12 @@ class DiarizationResult:
 
 
 def diarize_features(features: Features, *, num_speakers: Optional[int] = None, min_speakers: Optional[int] = None,
-                     max_speakers: Optional[int] = None, params: Optional[Mapping[str, Any]] = None) -> DiarizationResult:
-    """Run the pipeline on precomputed features (CPU; ``features.embed075`` may call back into the GPU)."""
+                     max_speakers: Optional[int] = None, params: Optional[Mapping[str, Any]] = None,
+                     known: Optional[np.ndarray] = None) -> DiarizationResult:
+    """Run the pipeline on precomputed features (CPU; ``features.embed075`` may call back into the GPU).
+
+    ``known`` (K x 192, ``diarize_tail``): voices to start from; the grouping of the windows then only adds the ones
+    that resemble none of them."""
 
     p = dict(DEFAULT_PARAMS, **(params or {}))
     if num_speakers is not None:
@@ -929,6 +1024,8 @@ def diarize_features(features: Features, *, num_speakers: Optional[int] = None, 
         lab = ahc_k(Xg, max_k)
     lab, C = merge_small(lab, Xg, np.full(len(Xg), 0.5), p["min_spk_s"],
                          keep_at_least=min_k if min_speakers else 0)
+    if known is not None and len(known):
+        C = np.concatenate([known, C[(C @ known.T).max(1) < p["tail_new_cos"]]]).astype(np.float32)
     if len(C) < min_k and len(Xg) >= min_k:
         lab = ahc_k(Xg, min_k)
         C = unit(np.stack([Xg[lab == l].mean(0) for l in np.unique(lab)]))
@@ -1084,6 +1181,74 @@ def diarize_features(features: Features, *, num_speakers: Optional[int] = None, 
     return DiarizationResult(active, primary, C.astype(np.float32), s.debug)
 
 
+def diarize_tail(features: Features, last: DiarizationResult,
+                 params: Optional[Mapping[str, Any]] = None) -> DiarizationResult:
+    """A growing recording between two full sorts: its last ``tail_s`` seconds are sorted again, starting from the
+    voices of ``last`` (the answer before); everything older stays as it was. Takes the same time however long the
+    recording is. Only for the running view: the last answer of a recording is always a full ``diarize_features``."""
+
+    from scipy.optimize import linear_sum_assignment
+
+    p = dict(DEFAULT_PARAMS, **(params or {}))
+    step = float(features.seg["chunk_step"])
+    # The tail always reaches back behind the end of the last answer, also after a long piece.
+    begin = min(features.duration_s - p["tail_s"], len(last.primary) * GRID_S - 2 * p["tail_margin_s"])
+    first = max(0, int(begin / step))
+    cut = first * step
+    embed = features.embed075
+    windows = {}
+    for name, (st, en, X) in features.windows.items():
+        keep = st >= cut
+        windows[name] = (st[keep] - cut, en[keep] - cut, X[keep])
+    seg = dict(features.seg, data=features.seg["data"][first:])
+    if features.seg.get("overlap_prob") is not None:
+        seg["overlap_prob"] = features.seg["overlap_prob"][first:]
+    tail = diarize_features(Features(seg, windows, features.duration_s - cut,
+                                     None if embed is None else lambda starts: embed(starts + cut)),
+                            params=params, known=last.centroids)
+    n, offset, K = grid_frames(features.duration_s), int(round(cut / GRID_S)), len(last.centroids)
+    fresh, tail_active = tail.primary[:n - offset], tail.active[:n - offset]
+
+    # ---- which known voice is each voice of the tail: shared frames plus similarity, one to one
+    old = last.primary[offset:offset + len(fresh)]
+    both = (fresh[:len(old)] >= 0) & (old >= 0)
+    shared = np.zeros((len(tail.centroids), K))
+    np.add.at(shared, (fresh[:len(old)][both], old[both]), 1.0)
+    together = shared.sum(1, keepdims=True)
+    share = np.where(together * GRID_S >= p["tail_share_s"], shared / np.maximum(1.0, together), 0.0)
+    cosine = tail.centroids @ last.centroids.T
+    name_of = np.full(len(tail.centroids), -1)
+    for a, b in zip(*linear_sum_assignment(-(share + cosine))):
+        if cosine[a, b] >= p["tail_new_cos"] or share[a, b] >= 0.5:
+            name_of[a] = b
+    heard = tail.centroids.any(1)
+    if len(name_of) and not heard.any() and name_of[0] < 0:
+        # less than one window of speech in the whole tail: nothing to tell voices by, so the last one goes on
+        name_of[0] = last.primary[last.primary >= 0][-1]
+    unnamed = np.flatnonzero(name_of < 0)
+    name_of[unnamed] = K + np.arange(len(unnamed))
+
+    # ---- the last answer up to the seam, the tail from there
+    seam = offset + int(round(p["tail_margin_s"] / GRID_S)) if first else 0
+    active, primary = np.zeros((n, K + len(unnamed)), bool), np.full(n, -1, np.int32)
+    active[:seam, :K], primary[:seam] = last.active[:seam], last.primary[:seam]
+    end = offset + len(fresh)
+    active[seam:end, name_of] = tail_active[seam - offset:]
+    primary[seam:end] = np.append(name_of, -1)[fresh[seam - offset:]]
+    centroids = np.concatenate([last.centroids, np.zeros((len(unnamed), last.centroids.shape[1]), np.float32)])
+    # A voice that has spoken more before the tail than in it keeps its print: the tail may have only a few of its
+    # sentences, with a newcomer's among them.
+    settled = last.centroids.any(1) & (last.active[:offset].sum(0) > last.active[offset:].sum(0))
+    moves = heard & ~np.append(settled, np.zeros(len(unnamed), bool))[name_of]
+    centroids[name_of[moves]] = tail.centroids[moves]
+    # a voice nothing is left of is no voice
+    used = np.flatnonzero(active.any(0))
+    new_index = np.full(active.shape[1] + 1, -1, np.int32)
+    new_index[used] = np.arange(len(used))
+    return DiarizationResult(active[:, used], new_index[primary], centroids[used].astype(np.float32),
+                             dict(tail.debug, tail_from_s=cut))
+
+
 # ---------------------------------------------------------------------------
 # Diarization payload
 # ---------------------------------------------------------------------------
@@ -1129,19 +1294,17 @@ def result_to_diarization_payload(result: DiarizationResult, duration_ms: int, *
 
     overlaps: list[Dict[str, Any]] = []
     multi = active.sum(1) >= 2 if K else np.zeros(n, bool)
+    changes = np.flatnonzero((active[1:] != active[:-1]).any(1)) + 1
     for a, b in _runs(multi):
-        t = a
-        while t < b:
+        first, last = np.searchsorted(changes, (a, b))
+        cuts = [a, *changes[first:last].tolist(), b]
+        for t, u in zip(cuts, cuts[1:]):
             ids = sorted(names[k] for k in np.flatnonzero(active[t]))
-            u = t + 1
-            while u < b and np.array_equal(active[u], active[t]):
-                u += 1
             if ms(u) > ms(t):
                 if overlaps and overlaps[-1]["end_ms"] == ms(t) and overlaps[-1]["speaker_ids"] == ids:
                     overlaps[-1]["end_ms"] = ms(u)
                 else:
                     overlaps.append({"start_ms": ms(t), "end_ms": ms(u), "speaker_ids": ids})
-            t = u
 
     total_ms = round((time.monotonic() - started) * 1000) if started is not None else 0
     return {
@@ -1273,6 +1436,7 @@ __all__ = [
     "compute_window_features",
     "diarize_audio",
     "diarize_features",
+    "diarize_tail",
     "embed_window_starts",
     "plan_scale_starts",
     "plan_window_starts",

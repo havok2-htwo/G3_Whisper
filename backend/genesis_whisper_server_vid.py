@@ -856,6 +856,12 @@ def embed_voice_windows(
 DIARIZATION_HALF_BATCH_FACTOR = 2
 
 
+def diarization_batch_windows(window_samples: int) -> int:
+    """Windows of ``window_samples`` in one batch of ``embed_diarization_windows`` as the server is configured."""
+
+    return configured_max_batch_size() * DIARIZATION_HALF_BATCH_FACTOR * length_batch_factor(window_samples)
+
+
 def _half_components() -> Dict[str, Any] | None:
     """The FP16 copy of the loaded model on its device (built once per model instance and device), None off CUDA.
     Caller holds no lock; the copy is made under ``_redimnet_lock``."""

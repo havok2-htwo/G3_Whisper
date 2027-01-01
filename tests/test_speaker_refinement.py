@@ -2,7 +2,8 @@ import unittest
 
 import numpy as np
 
-from backend.genesis_whisper_server_speaker_matching import SpeakerCloud
+from backend import genesis_whisper_server_speaker_refinement as refinement
+from backend.genesis_whisper_server_speaker_matching import SpeakerCloud, _subtract_intervals
 from backend.genesis_whisper_server_speaker_refinement import refine_speaker_turns
 from backend.genesis_whisper_server_vid import EmbeddedVoiceWindow, REDIMNET_EMBEDDING_DIMENSION
 
@@ -502,6 +503,38 @@ class SpeakerRefinementTests(unittest.TestCase):
         turns, standard, overlaps, clouds = _regular_fixture()
         with self.assertRaisesRegex(ValueError, "speaker_refinement"):
             refine_speaker_turns("aggressive", turns, standard, overlaps, clouds)
+
+
+class LongRecordingTests(unittest.TestCase):
+    """The lookups for recordings with thousands of turns find what a loop over all of them finds."""
+
+    def test_lookups_equal_the_plain_loops(self) -> None:
+        rng = np.random.default_rng(3)
+        found = {"overlap": 0, "turn": 0, "several": 0, "cut": 0}
+        for spans in [0, 1, 2] + [30] * 40:
+            starts = rng.integers(0, 300, spans) * 10
+            intervals = refinement._merge_intervals([(int(a), int(a + 10 * rng.integers(0, 9))) for a in starts])
+            turns = [{"speaker_id": "AB"[int(rng.integers(0, 2))], "start_ms": int(a), "end_ms": int(a + 10 * rng.integers(1, 90))}
+                     for a in starts]
+            by_speaker = refinement._turns_by_speaker(turns)
+            for _ in range(60):
+                start = int(rng.integers(0, 310)) * 10
+                end = start + 10 * int(rng.integers(1, 30))
+                overlap = any(b > start and a < end for a, b in intervals)
+                self.assertEqual(refinement._overlaps_any(start, end, intervals), overlap)
+                around = [index for index, turn in enumerate(turns)
+                          if turn["speaker_id"] == "A" and turn["start_ms"] <= start and turn["end_ms"] >= end]
+                self.assertEqual(refinement._find_unique_containing_turn(by_speaker, "A", start, end),
+                                 around[0] if len(around) == 1 else None)
+                free = [not any(a <= at < b for a, b in intervals) for at in range(start, end, 10)]
+                pieces = _subtract_intervals(start, end, intervals)
+                self.assertEqual([any(a <= at < b for a, b in pieces) for at in range(start, end, 10)], free)
+                self.assertEqual(len(pieces), sum(1 for before, now in zip([False] + free, free) if now and not before))
+                found["overlap"] += overlap
+                found["turn"] += len(around) == 1
+                found["several"] += len(around) > 1
+                found["cut"] += len(pieces) > 1
+        self.assertGreater(min(found.values()), 50, found)  # the cases that matter did come up
 
 
 if __name__ == "__main__":

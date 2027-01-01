@@ -61,12 +61,15 @@ def note_gpu_activity() -> None:
             pass
 
 
-# Two classes of GPU work. Interactive: everything that answers a request directly (the default:
+# Three classes of GPU work. Interactive: everything that answers a request directly (the default:
 # short transcripts and their language detection, embeddings, speaker turns of a live section, v1, the admin
-# playground). Background: every phase of a diarization or a long transcript, including its ASR batches. The v2
+# playground). Live: the next piece of a recording that is running, somebody reads along but nobody waits for the
+# word. Background: every phase of a diarization or a long transcript, including its ASR batches. The v2
 # handler sets the class per request; it travels with the request's context into its tasks and worker threads.
 INTERACTIVE = "interactive"
+LIVE = "live"
 BACKGROUND = "background"
+GPU_CLASSES = (INTERACTIVE, LIVE, BACKGROUND)  # the order the GPU serves them in
 _gpu_class: ContextVar[str] = ContextVar("g3_gpu_class", default=INTERACTIVE)
 
 
@@ -77,7 +80,7 @@ def current_gpu_class() -> str:
 def set_gpu_class(gpu_class: str) -> Any:
     """Make ``gpu_class`` the class of the current request's GPU work; returns the token for ``reset_gpu_class``."""
 
-    if gpu_class not in (INTERACTIVE, BACKGROUND):
+    if gpu_class not in GPU_CLASSES:
         raise ValueError(f"Unbekannte GPU-Klasse '{gpu_class}'.")
     return _gpu_class.set(gpu_class)
 
@@ -96,19 +99,19 @@ def gpu_class_scope(gpu_class: str) -> Iterator[None]:
 
 
 class PriorityGpuLock:
-    """The process-wide local GPU lock: interactive waiters before background waiters, FIFO inside each class.
+    """The process-wide local GPU lock: waiters in the order of GPU_CLASSES, FIFO inside each class.
 
     A waiter's class is the caller's ``current_gpu_class()`` at ``acquire``. A release hands the lock straight to
-    the first interactive waiter, else to the first background one, so a background waiter only gets the GPU
-    while no interactive one waits. A running hold is never interrupted: bulk work stays preemptible only between
-    its slices (run_sliced_gpu_phase). There is deliberately no ageing: background work waits as long as
+    the first waiter of the first class that has one, so a background waiter only gets the GPU
+    while no interactive or live one waits. A running hold is never interrupted: bulk work stays preemptible only
+    between its slices (run_sliced_gpu_phase). There is deliberately no ageing: background work waits as long as
     interactive work keeps arriving (owner decision). Drop-in for ``asyncio.Lock`` (``async with``,
     ``acquire``/``release``/``locked``).
     """
 
     def __init__(self) -> None:
         self._locked = False
-        self._waiters: Dict[str, Deque[asyncio.Future]] = {INTERACTIVE: deque(), BACKGROUND: deque()}
+        self._waiters: Dict[str, Deque[asyncio.Future]] = {gpu_class: deque() for gpu_class in GPU_CLASSES}
 
     def locked(self) -> bool:
         return self._locked
@@ -140,7 +143,7 @@ class PriorityGpuLock:
     def release(self) -> None:
         if not self._locked:
             raise RuntimeError("GPU-Sperre ist nicht gehalten.")
-        for gpu_class in (INTERACTIVE, BACKGROUND):
+        for gpu_class in GPU_CLASSES:
             queue = self._waiters[gpu_class]
             while queue:
                 waiter = queue.popleft()
@@ -262,7 +265,9 @@ async def run_sliced_gpu_phase(
 
 __all__ = [
     "BACKGROUND",
+    "GPU_CLASSES",
     "INTERACTIVE",
+    "LIVE",
     "PriorityGpuLock",
     "add_gpu_activity_listener",
     "current_gpu_class",

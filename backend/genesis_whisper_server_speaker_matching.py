@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from bisect import bisect_right
 from dataclasses import dataclass, replace
 from numbers import Real
 from typing import Any, Iterable, Mapping, Sequence
@@ -65,7 +66,7 @@ class SpeakerCloud:
     def inliers(self) -> list[EmbeddedVoiceWindow]:
         return [self.samples[index] for index in self.inlier_indices]
 
-    def public_embeddings(self) -> list[dict[str, Any]]:
+    def public_embeddings(self, representatives: int = MAX_RETURNED_EMBEDDINGS - 1) -> list[dict[str, Any]]:
         if self.prototype is None:
             return []
         response: list[dict[str, Any]] = [
@@ -74,8 +75,7 @@ class SpeakerCloud:
                 "vector": self.prototype.astype(float).tolist(),
             }
         ]
-        representatives = _select_representatives(self.inliers, MAX_RETURNED_EMBEDDINGS - 1)
-        for item in representatives:
+        for item in _select_representatives(self.inliers, representatives):
             response.append(
                 {
                     "kind": "representative",
@@ -414,12 +414,11 @@ def _subtract_intervals(
 ) -> list[tuple[int, int]]:
     # ``excluded`` is sorted and unioned by the caller.  A cursor is both
     # simpler and avoids repeatedly rebuilding a growing pieces list for every
-    # overlap in a long recording.
+    # overlap in a long recording.  It starts at the first one that ends later.
     pieces: list[tuple[int, int]] = []
     cursor = start_ms
-    for excluded_start, excluded_end in excluded:
-        if excluded_end <= cursor:
-            continue
+    for index in range(bisect_right(excluded, start_ms, key=lambda interval: interval[1]), len(excluded)):
+        excluded_start, excluded_end = excluded[index]
         if excluded_start >= end_ms:
             break
         if excluded_start > cursor:
