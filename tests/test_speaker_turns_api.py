@@ -159,8 +159,8 @@ class SpeakerTurnsParsingTests(unittest.TestCase):
                 self.assertEqual((raised.exception.status_code, raised.exception.code), (422, "INVALID_REQUEST"))
                 self.assertEqual(raised.exception.details, {"field": "request.speaker_turns"})
 
-    def test_only_transcript_mode_may_carry_the_field(self) -> None:
-        for mode in ("embedding", "transcript_embedding", "diarization"):
+    def test_only_the_modes_with_a_text_of_one_piece_may_carry_the_field(self) -> None:
+        for mode in ("embedding", "diarization"):
             with self.subTest(mode=mode):
                 with self.assertRaises(v2.V2ApiError) as raised:
                     v2._parse_request_json(
@@ -684,7 +684,8 @@ class CapabilitiesTests(unittest.TestCase):
     def test_speaker_turns_offered_with_checkpoint_and_switch(self) -> None:
         self.assertEqual(
             self._caps(True)["speaker_turns"],
-            {"supported": True, "embedding_model": "ReDimNet2-B6", "dimension": 192, "max_known_speakers": 16},
+            {"supported": True, "embedding_model": "ReDimNet2-B6", "dimension": 192, "max_known_speakers": 16,
+             "modes": ["transcript", "transcript_embedding"]},
         )
 
     def test_speaker_turns_not_offered_without_checkpoint_or_switch(self) -> None:

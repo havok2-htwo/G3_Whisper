@@ -40,6 +40,8 @@ SPEAKER_TURNS_DIMENSION = 192
 SPEAKER_TURNS_MAX_KNOWN = 16
 SPEAKER_TURNS_MAX_TURNS = 64  # the Genesis3 reader drops an answer with more turns
 SPEAKER_TURNS_MAX_ID_LENGTH = 64
+# ``transcript``: a section of a meeting; ``transcript_embedding``: one piece of voice input (..._voice_parts).
+SPEAKER_TURNS_MODES = ("transcript", "transcript_embedding")
 # Section windows: name -> (length s, hop s). Embedded in server batches (<= 8, padded to 1/2/4/8).
 SECTION_WINDOW_SCALES: Dict[str, tuple[float, float]] = {"w15": (1.5, 0.5), "w30": (3.0, 1.0)}
 
@@ -72,6 +74,7 @@ def speaker_turns_capability(available: bool) -> Dict[str, Any]:
         "embedding_model": SPEAKER_TURNS_EMBEDDING_MODEL,
         "dimension": SPEAKER_TURNS_DIMENSION,
         "max_known_speakers": SPEAKER_TURNS_MAX_KNOWN,
+        "modes": list(SPEAKER_TURNS_MODES),
     }
 
 
@@ -465,6 +468,7 @@ __all__ = [
     "SPEAKER_TURNS_EMBEDDING_MODEL",
     "SPEAKER_TURNS_MAX_KNOWN",
     "SPEAKER_TURNS_MAX_TURNS",
+    "SPEAKER_TURNS_MODES",
     "assign_words_to_turns",
     "parse_speaker_turns_request",
     "section_features",

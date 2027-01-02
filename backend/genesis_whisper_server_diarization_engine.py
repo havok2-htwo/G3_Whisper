@@ -24,7 +24,7 @@ import asyncio
 import sys
 import time
 from functools import partial
-from typing import Any, Dict, List, Mapping, Optional, Sequence
+from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional, Sequence
 
 import numpy as np
 
@@ -44,6 +44,7 @@ from .genesis_whisper_server_local_diarization import (
     diarize_features,
     diarize_tail,
     plan_scale_starts,
+    plan_window_starts,
     result_to_diarization_payload,
     speech_frames_from_seg,
 )
@@ -70,6 +71,14 @@ from .genesis_whisper_server_vid import (
     embed_voice_windows,
     prepare_diarization_half,
     prepare_window_length,
+)
+from .genesis_whisper_server_voice_parts import (
+    COARSE,
+    FINE,
+    PART_MIN_SPEECH,
+    PART_WINDOW_SCALES,
+    touching,
+    voice_parts,
 )
 
 
@@ -358,6 +367,50 @@ async def compute_section_turns(
     return await asyncio.to_thread(_cpu)
 
 
+async def compute_voice_parts(
+    lock: asyncio.Lock,
+    audio: np.ndarray,
+    known_speakers: Sequence[Mapping[str, Any]],
+    whole_print: Callable[[], Awaitable[np.ndarray]],
+) -> List[Dict[str, Any]]:
+    """Turns (without text) of one piece of voice input (``..._voice_parts``): ``whole_print()`` gives the print of
+    the whole piece, the 1.5 s windows follow, the 0.75 s windows only where the voice deviates. Speech mask and
+    window choice: Silero, without a local copy the seg-3.0 mask."""
+
+    samples = np.ascontiguousarray(np.asarray(audio, np.float32).reshape(-1))
+    frame_samples = int(GRID_S * SAMPLE_RATE)
+    probs = None
+    if _wxc.silero_available_locally():
+        whole, probs = await asyncio.gather(whole_print(), asyncio.to_thread(_section_silero, samples))
+    else:
+        whole = await whole_print()
+    n = section_frames(len(samples))
+    if probs is None:
+        segmentation = await segment_sliced(lock, samples)
+        speech = mask = await asyncio.to_thread(section_speech_mask, segmentation, n)
+    else:
+        speech, frame_samples = np.asarray(probs) > SILERO_SPEECH_PROB, SILERO_FRAME_SAMPLES
+        middle = (np.arange(n) + 0.5) * GRID_S * SAMPLE_RATE
+        mask = speech[np.minimum((middle // SILERO_FRAME_SAMPLES).astype(int), len(speech) - 1)]
+
+    async def windows(name: str, frames: Optional[np.ndarray] = None) -> Any:
+        length_s, hop_s = scale = PART_WINDOW_SCALES[name]
+        starts = plan_window_starts(len(samples), length_s, hop_s, speech, frame_samples, PART_MIN_SPEECH)
+        if frames is not None:
+            starts = starts[touching(starts / SAMPLE_RATE, length_s, frames)]
+        vectors = await embed_scales(lock, samples, {name: starts}, {name: scale})
+        return assemble_windows({name: starts}, vectors, {name: scale})[name]
+
+    loop = asyncio.get_running_loop()
+
+    def listen_closely(frames: np.ndarray) -> Any:
+        """Worker thread: run the sliced GPU phase for the 0.75 s windows on the loop and wait for it."""
+
+        return asyncio.run_coroutine_threadsafe(windows(FINE, frames), loop).result()
+
+    return await asyncio.to_thread(voice_parts, mask, await windows(COARSE), listen_closely, whole, known_speakers)
+
+
 def _section_silero(samples: np.ndarray) -> Optional[np.ndarray]:
     """Silero probabilities of a section, None when Silero fails (the seg-3.0 mask then picks the windows)."""
 
@@ -400,10 +453,10 @@ def section_words(text: str, aligned: Sequence[Mapping[str, Any]]) -> List[Dict[
 
 
 def warmup_segmentation() -> bool:
-    """Startup (GPU thread): load seg-3.0, run it once on 10 s of quiet noise, warm ReDimNet's 1.5 s shapes and the
-    batch diarization (FP16 windows, numba Viterbi). With speaker_turns on, also load MMS_FA (word times of the turns, ~0.6 GB fp16
-    resident from then on) and Silero (window choice) when their files are local, so the first live section pays no
-    load under the GPU lock; nothing is downloaded. False when no seg-3.0 checkpoint is usable."""
+    """Startup (GPU thread): load seg-3.0, run it once on 10 s of quiet noise, warm ReDimNet's 1.5 s and 0.75 s shapes
+    and the batch diarization (FP16 windows, numba Viterbi). With speaker_turns on, also load MMS_FA (word times of the
+    turns, ~0.6 GB fp16 resident from then on) and Silero (window choice) when their files are local, so the first live
+    section pays no load under the GPU lock; nothing is downloaded. False when no seg-3.0 checkpoint is usable."""
 
     from .genesis_whisper_server_segmentation import load_segmentation_model
 
@@ -418,7 +471,8 @@ def warmup_segmentation() -> bool:
     with shared_gpu_lease():
         model.segment((rng.standard_normal(10 * SAMPLE_RATE) * 1e-3).astype(np.float32))
     prepare_window_length(int(SECTION_WINDOW_SCALES["w15"][0] * SAMPLE_RATE))
-    print("[WARMUP-SEG] Segmentierung (seg-3.0) und ReDimNet 1,5 s sind bereit.", file=sys.stderr)
+    prepare_window_length(int(PART_WINDOW_SCALES[FINE][0] * SAMPLE_RATE))
+    print("[WARMUP-SEG] Segmentierung (seg-3.0) und ReDimNet 1,5 s / 0,75 s sind bereit.", file=sys.stderr)
     _warmup_local_diarization()
     if speaker_turns_switch():
         _warmup_speaker_turns_helpers()
@@ -466,6 +520,7 @@ __all__ = [
     "DIARIZATION_ENGINE_LOCAL",
     "SPEAKER_TURNS_MAX_AUDIO_S",
     "compute_section_turns",
+    "compute_voice_parts",
     "diarization_capability",
     "embed_diarization_scales",
     "embed_scales",

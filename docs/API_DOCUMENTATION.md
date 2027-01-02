@@ -311,9 +311,10 @@ active ASR model in `models.asr.id`.
 
 #### `transcript` mit `speaker_turns` (Live-Sprecher)
 
-Vertrag mit Genesis3 (docs/243 §8.8). Nur wenn `GET /v2/capabilities` `speaker_turns.supported: true` meldet, nur im
-Modus `transcript`. Der Server ist zustandslos: der Client schickt je Abschnitt die laufenden Sprecher-Zentroide
-seiner Aufnahme mit.
+Vertrag mit Genesis3 (docs/243 §8.8). Nur wenn `GET /v2/capabilities` `speaker_turns.supported: true` meldet. Hier der
+Abschnitt eines laufenden Meetings; fuer ein Stueck Stimmeingabe siehe
+[`transcript_embedding` mit `speaker_turns`](#transcript_embedding-mit-speaker_turns-wer-redet-dazwischen). Der Server
+ist zustandslos: der Client schickt je Abschnitt die laufenden Sprecher-Zentroide seiner Aufnahme mit.
 
 ```json
 {
@@ -333,7 +334,8 @@ seiner Aufnahme mit.
   `422 INVALID_REQUEST` mit `error.details.field = "request.speaker_turns"` (bei "nicht angeboten" zusaetzlich
   `reason: "not_supported"`), immer vor dem Dekodieren des Audios. Der Genesis3-Client schickt dann genau einmal ohne
   das Feld.
-- `transcript_embedding`, `embedding` und `diarization` kennen das Feld nicht (422).
+- `embedding` und `diarization` kennen das Feld nicht (422), `transcript_embedding` nur, wenn
+  `speaker_turns.modes` ihn nennt (aeltere Server: 422).
 
 Ergebnis: `result.transcript` wie ohne das Feld, dazu
 
@@ -427,6 +429,49 @@ still returns HTTP 200 with the transcript intact:
 
 The pure `embedding` mode continues to return HTTP 422 when no embedding can be created,
 because that mode has no independent transcript result to preserve.
+
+#### `transcript_embedding` mit `speaker_turns` (wer redet dazwischen)
+
+Fuer ein Stueck Stimmeingabe (ein Satz oder mehrere, an Pausen geschnitten). Redet jemand ohne Pause dazwischen, steckt
+er im selben Stueck, und ein einziger Abdruck gibt seinen Worten den Namen des anderen. Mit dem Feld sagt der Server
+zusaetzlich, welcher Teil des Stuecks von wem ist. Nur wenn `speaker_turns.modes` in `GET /v2/capabilities`
+`transcript_embedding` nennt; sonst `422 INVALID_REQUEST` mit `error.details.field = "request.speaker_turns"`, und der
+Client schickt dasselbe Stueck ohne das Feld.
+
+Anfrage und `result.speaker_turns` haben dieselbe Form wie oben, `result.transcript` und `result.embedding` sind
+dieselben wie ohne das Feld.
+
+- `known_speakers`: die Stimmen des Gespraechs, je ein Vektor, ob mit Profil oder nur gehoert, hoechstens 16. Am besten
+  der laufende Mittelwert der Stimme in diesem Gespraech, am Anfang der Mittelwert ihres Profils. Der Server behaelt
+  nichts.
+- Erst grob, dann fein: 1,5-s-Fenster alle 0,75 s werden mit der bekannten Stimme verglichen, zu der das ganze Stueck am
+  besten passt. Liegen alle nah an ihr (Kosinus ab 0,6, und an keiner anderen bekannten naeher) oder alle weit weg (bis
+  0,4), ist das Stueck ein Turn und es wird nichts weiter gerechnet. Nur um auffaellige Stellen herum folgen
+  0,75-s-Fenster alle 0,25 s, und je 20 ms wird entschieden.
+- `speaker_ref`: eine gesendete `id` oder `new:1`, `new:2` ... Ein Teil, in den kein ganzes Fenster passt, behaelt seine
+  `speaker_ref`, hat aber `vector` und `cos` `null`. Ein `new:k` heisst nur "nicht die Hauptstimme und keine andere
+  gesendete": wer ein Profil mit mehreren Aufnahmen hat, vergleicht `vector` selbst noch einmal damit.
+- `text`: bei einem Turn der ganze Text, unveraendert und ohne Ausrichtung. Bei mehreren kommen die Worte wie oben ueber
+  MMS_FA zu ihren Turns; gelingt das nicht (`SPEAKER_TURNS_WORDS_UNALIGNED`), ist `text` ueberall leer.
+- Der Text und der Abdruck haengen nie an den Turns: scheitern sie (`SPEAKER_TURNS_UNAVAILABLE`) oder ist das Stueck
+  laenger als 60 s (`SPEAKER_TURNS_AUDIO_TOO_LONG`), ist nur `speaker_turns` `null`. Ohne Abdruck
+  (`VOICE_EMBEDDING_UNAVAILABLE`, zu wenig Sprache) gibt es auch keine Turns.
+- Messung (ganze Bibliothek je Gespraech, Client mit laufenden Mittelwerten; Anteil der Sprechzeit bekannter Stimmen).
+  "Dazwischen" ist jeder Beitrag ab 0,3 s, der nicht der Hauptstimme des Stuecks gehoert:
+
+| | oeffentliche Aufnahmen, ein Abdruck | mit Turns | eigene Gespraeche, ein Abdruck | mit Turns |
+|---|---|---|---|---|
+| richtiger Name | 81,8 % | 95,2 % | 92,6 % | 97,6 % |
+| falscher Name | 12,1 % | 1,9 % | 3,5 % | 0,4 % |
+| Dazwischen unter dem Namen der Hauptstimme | 79,2 % | 9,8 % | 75,1 % | 8,9 % |
+| Stimme ohne Profil unter einem Namen | 25,6 % | 5,2 % | 38,7 % | 4,6 % |
+| Worte einer Stimme verloren, die allein spricht | 4,2 % | 1,4 % | 2,5 % | 0,9 % |
+
+- Kosten: 66 grobe Fenster je Minute Sprache und im Mittel 47 feine, die nur in etwa jedem dritten Stueck. Die Worte
+  werden nur ausgerichtet, wenn mehr als eine Stimme gefunden wurde.
+- Dasselbe "erst grob, dann fein" bringt Meetings (`diarization`) nichts: dort laeuft die feinste Stufe schon nur bei
+  Bedarf. Auch die mittlere nur bei Bedarf zu rechnen, spart rund ein Zehntel der Karte und hebt die Fehlerrate von
+  11,81 auf 11,89 % (111 oeffentliche Aufnahmen), in einzelnen um mehr als einen Punkt.
 
 #### `diarization` request
 
@@ -932,7 +977,8 @@ Response shape:
   "modes": ["embedding", "transcript", "transcript_embedding", "diarization"],
   "embedding": { "id": "ReDimNet2-B6" },
   "diarization": { "configured": true, "engine": "local", "model": "g3-whisper/seg3-redimnet2-v4" },
-  "speaker_turns": { "supported": true, "embedding_model": "ReDimNet2-B6", "dimension": 192, "max_known_speakers": 16 },
+  "speaker_turns": { "supported": true, "embedding_model": "ReDimNet2-B6", "dimension": 192, "max_known_speakers": 16,
+    "modes": ["transcript", "transcript_embedding"] },
   "progress": { "supported": true, "header": "X-Progress-ID", "path": "/v2/progress/{progress_id}", "ttl_seconds": 285 },
   "session": {
     "supported": true, "mode": "diarization", "sample_rate": 16000, "formats": ["wav", "flac", "ogg/opus"],
@@ -951,7 +997,7 @@ Notes:
 - `language.options` is `auto` plus the languages of the default model, i.e. what a request without `request.model` may send (with Cohere 2.0 as default the same list as before). The lists of the other served models are in `models[].languages`.
 - `diarization.configured`: ein seg-3.0-Checkpoint ist vorhanden und sein letzter Ladeversuch ist nicht gescheitert (sonst antwortet der Modus `diarization` mit `503 MODEL_UNAVAILABLE`).
 - `diarization.engine` ist immer `local` (seg-3.0 + ReDimNet2 im Prozess); das Feld bleibt fuer Clients, die es lesen. Der fruehere Wert `dia` (externer G3_DIA-Server) kommt nicht mehr vor. `model` ist `g3-whisper/seg3-redimnet2-v4`.
-- `speaker_turns` (siehe [`transcript` mit `speaker_turns`](#transcript-mit-speaker_turns-live-sprecher)): `supported: true` nur bei `speaker_turns_enabled`, nutzbarem seg-3.0-Checkpoint und lokal vorhandenem MMS_FA-Checkpoint (`<torch-hub>/checkpoints/model.pt`, fuer die Wortzeiten), sonst `{ "supported": false }`. Die Abfrage prueft nur Dateien, laedt kein Modell und wartet nie auf ein laufendes Laden.
+- `speaker_turns` (siehe [`transcript` mit `speaker_turns`](#transcript-mit-speaker_turns-live-sprecher)): `supported: true` nur bei `speaker_turns_enabled`, nutzbarem seg-3.0-Checkpoint und lokal vorhandenem MMS_FA-Checkpoint (`<torch-hub>/checkpoints/model.pt`, fuer die Wortzeiten), sonst `{ "supported": false }`. Die Abfrage prueft nur Dateien, laedt kein Modell und wartet nie auf ein laufendes Laden. `modes`: in welchen Modi das Feld erlaubt ist; fehlt es (aeltere Server), nur in `transcript`.
 - `progress` (siehe [`GET /v2/progress/{progress_id}`](#get-v2progressprogress_id)): fehlt bei aelteren Servern; dann gibt es keine Fortschrittsabfrage und ein Client fragt nicht nach.
 - `session` (see [`diarization` with `session`](#diarization-with-session-a-recording-that-is-still-running)): `diarization` takes a running recording piece by piece. Missing on older servers, which answer `request.session` with 422. `idle_seconds` is how long a recording waits for its next piece.
 - Older servers answer this path with the HTML landing page and status 200, not with 404. A client must treat a non-JSON answer as "not available".

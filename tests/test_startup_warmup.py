@@ -236,7 +236,8 @@ class SegmentationWarmupTests(unittest.TestCase):
                 ):
                     server._warmup_segmentation()
                 self.assertEqual(load.call_count, loads)
-                self.assertEqual(prepare.call_count, loads)
+                # the windows of a live section (1.5 s) and of a closer look at voice input (0.75 s)
+                self.assertEqual([call.args for call in prepare.call_args_list], [(24000,), (12000,)])
                 # the batch diarization (FP16 windows, Viterbi) is warmed whatever the speaker_turns switch says
                 self.assertEqual(warm_diarization.call_count, loads)
                 self.assertEqual(warm_helpers.call_count, helpers)

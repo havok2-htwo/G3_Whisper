@@ -112,6 +112,8 @@ Core backend files:
   - port of the pyannote segmentation-3.0 network (speech/overlap count per frame), checkpoint lookup
 - [backend/genesis_whisper_server_speaker_turns.py](x:/dev/G3_WHISPER/backend/genesis_whisper_server_speaker_turns.py)
   - live speaker turns of one transcript section
+- [backend/genesis_whisper_server_voice_parts.py](x:/dev/G3_WHISPER/backend/genesis_whisper_server_voice_parts.py)
+  - who speaks where inside one piece of voice input, coarse windows first and fine ones only where the voice deviates
 - [backend/genesis_whisper_server_wxc.py](x:/dev/G3_WHISPER/backend/genesis_whisper_server_wxc.py)
   - WXC transcribe-first path: batched Silero VAD, superchunk building,
     MMS_FA word alignment, sentence regrouping, iterative 192D speaker verification

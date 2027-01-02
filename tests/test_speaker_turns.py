@@ -75,6 +75,7 @@ class RequestTests(unittest.TestCase):
     def test_capability_block(self) -> None:
         self.assertEqual(st.speaker_turns_capability(True), {
             "supported": True, "embedding_model": "ReDimNet2-B6", "dimension": 192, "max_known_speakers": 16,
+            "modes": ["transcript", "transcript_embedding"],
         })
         self.assertEqual(st.speaker_turns_capability(False), {"supported": False})
 

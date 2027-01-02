@@ -32,6 +32,7 @@ from .genesis_whisper_server_diarization_engine import (
     LOCAL_WINDOW_FILTER,
     SPEAKER_TURNS_MAX_AUDIO_S,
     compute_section_turns,
+    compute_voice_parts,
     diarization_capability,
     run_local_diarization,
     section_words,
@@ -115,6 +116,7 @@ from .genesis_whisper_server_speaker_refinement import refine_speaker_turns
 from .genesis_whisper_server_segmentation import SEGMENTATION_MODEL_NAME
 from . import genesis_whisper_server_session as session_memory
 from .genesis_whisper_server_speaker_turns import (
+    SPEAKER_TURNS_MODES,
     assign_words_to_turns as assign_section_words,
     parse_speaker_turns_request,
     speaker_turns_capability,
@@ -280,17 +282,18 @@ def _parse_request_json(raw_value: str | None) -> dict[str, Any]:
                 f"language '{normalized_language}' wird nicht unterstuetzt.",
             )
 
-    # speaker_turns (Genesis3 docs/243 8.8): live speaker turns of one section, transcript mode only. Whether the
-    # server offers it at all is checked by the endpoint (capabilities), the shape here. Always INVALID_REQUEST:
+    # speaker_turns (Genesis3 docs/243 8.8): who speaks where in one section of a meeting (transcript) or in one piece
+    # of voice input (transcript_embedding). Whether the server offers it at all is checked by the endpoint
+    # (capabilities), the shape here. Always INVALID_REQUEST:
     # the Genesis3 client retries exactly that code once without the field.
     speaker_turns_value = payload.get("speaker_turns")
     known_section_speakers: list[dict[str, Any]] | None = None
     if speaker_turns_value is not None:
-        if mode != "transcript":
+        if mode not in SPEAKER_TURNS_MODES:
             raise V2ApiError(
                 422,
                 "INVALID_REQUEST",
-                "speaker_turns ist nur im Modus 'transcript' erlaubt.",
+                "speaker_turns ist nur in den Modi 'transcript' und 'transcript_embedding' erlaubt.",
                 details={"field": "request.speaker_turns"},
             )
         try:
@@ -1346,6 +1349,20 @@ async def _transcribe_with_speaker_turns(
         warnings.append({"code": "SPEAKER_TURNS_UNAVAILABLE", "message": str(turns_error)[:300]})
         return text, transcription_ms, model_id, decision, None, timings, warnings
 
+    words = await _timed_words(request, audio, text, timings, warnings)
+    wire = turns_to_wire(assign_section_words(turns, words))
+    return text, transcription_ms, model_id, decision, wire, timings, warnings
+
+
+async def _timed_words(
+    request: Request,
+    audio: np.ndarray,
+    text: str,
+    timings: dict[str, int],
+    warnings: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """The words of ``text`` with their times in ``audio`` (one forced alignment); [] plus a warning without them."""
+
     words: list[dict[str, Any]] = []
     if text.strip() and not mms_available_locally():
         # The capability is only offered with MMS_FA on disk; a request that still arrives (cached capabilities,
@@ -1354,7 +1371,8 @@ async def _transcribe_with_speaker_turns(
     elif text.strip():
         align_started = time.monotonic()
         try:
-            aligned = await _align_words_sliced(request, audio, [(0.0, duration_s)], [text], allow_download=False)
+            whole = [(0.0, get_audio_duration_seconds(audio))]
+            aligned = await _align_words_sliced(request, audio, whole, [text], allow_download=False)
             words = section_words(text, aligned)
             if not words:
                 warnings.append({"code": "SPEAKER_TURNS_WORDS_UNALIGNED"})
@@ -1362,8 +1380,68 @@ async def _transcribe_with_speaker_turns(
             print(f"[WARNUNG-TURNS] Wortzeiten fehlgeschlagen: {describe_error(exc)}", file=sys.stderr)
             warnings.append({"code": "SPEAKER_TURNS_WORDS_UNALIGNED", "message": str(exc)[:300]})
         timings["alignment"] = round((time.monotonic() - align_started) * 1000)
-    wire = turns_to_wire(assign_section_words(turns, words))
-    return text, transcription_ms, model_id, decision, wire, timings, warnings
+    return words
+
+
+async def _transcribe_with_voice_parts(
+    request: Request,
+    audio: np.ndarray,
+    language_override: str | None,
+    known_speakers: Sequence[Mapping[str, Any]],
+    apply_repetition_filter: bool,
+) -> tuple[str, int, str, LanguageDecision, list[float] | None, list[dict[str, Any]] | None, dict[str, int],
+           list[dict[str, Any]]]:
+    """``transcript_embedding`` with ``speaker_turns``: (text, transcription ms, served model, language decision, print
+    of the whole piece or None, wire turns or None, extra timings, warnings).
+
+    Text and print are those of the mode without the field and never depend on the turns: whatever fails there
+    leaves ``turns`` None plus a warning. The ASR job runs next to the speaker part; the words get times only when
+    more than one voice was found, a piece with one voice carries its text as it is.
+    """
+
+    timings: dict[str, int] = {}
+    warnings: list[dict[str, Any]] = []
+    vector: list[float] | None = None
+
+    async def whole_print() -> np.ndarray:
+        nonlocal vector
+        vector, timings["embedding"] = await _generate_embedding(request, audio)
+        return np.asarray(vector, np.float32)
+
+    async def _turns() -> tuple[list[dict[str, Any]] | None, Exception | None]:
+        started = time.monotonic()
+        try:
+            if get_audio_duration_seconds(audio) > SPEAKER_TURNS_MAX_AUDIO_S:
+                await whole_print()
+                warnings.append({"code": "SPEAKER_TURNS_AUDIO_TOO_LONG", "max_seconds": SPEAKER_TURNS_MAX_AUDIO_S})
+                return None, None
+            found = await compute_voice_parts(request.app.state.local_gpu_lock, audio, known_speakers, whole_print)
+            timings["speaker_turns"] = round((time.monotonic() - started) * 1000)
+            return found, None
+        except Exception as exc:
+            if vector is not None:
+                print(f"[WARNUNG-TURNS] Stimmteile fehlgeschlagen, Text und Abdruck bleiben: {describe_error(exc)}", file=sys.stderr)
+                warnings.append({"code": "SPEAKER_TURNS_UNAVAILABLE", "message": str(exc)[:300]})
+                return None, None
+            if isinstance(exc, ValueError):  # too little speech for a print: the text is still good
+                timings["embedding"] = round((time.monotonic() - started) * 1000)
+                warnings.append({"code": "VOICE_EMBEDDING_UNAVAILABLE", "message": str(exc)})
+                return None, None
+            return None, exc
+
+    (text, transcription_ms, _, model_id, decision), (turns, error) = await asyncio.gather(
+        _transcribe_audio(request, audio, language_override), _turns()
+    )
+    if error is not None:
+        raise error
+    if apply_repetition_filter:
+        text = filter_repeated_patterns(text)
+    if turns is not None and len(turns) > 1:
+        turns = assign_section_words(turns, await _timed_words(request, audio, text, timings, warnings))
+    elif turns:
+        turns = [{**turns[0], "text": text}]
+    wire = None if turns is None else turns_to_wire(turns)
+    return text, transcription_ms, model_id, decision, vector, wire, timings, warnings
 
 
 def _record_log(
@@ -2014,6 +2092,33 @@ def create_v2_api(app: FastAPI) -> FastAPI:
                 timings["transcription"] = transcription_ms
                 models["asr"] = {"id": asr_model_id}
                 result = {"transcript": {"text": transcript_text, "language": language_decision.language}}
+            elif mode == "transcript_embedding" and parsed.get("speaker_turns") is not None:
+                (
+                    transcript_text,
+                    transcription_ms,
+                    asr_model_id,
+                    language_decision,
+                    vector,
+                    wire_turns,
+                    turn_timings,
+                    turn_warnings,
+                ) = await _transcribe_with_voice_parts(
+                    http_request,
+                    audio,
+                    parsed.get("language"),
+                    parsed["speaker_turns"]["known_speakers"],
+                    filter_enabled,
+                )
+                embedding_ms = turn_timings.get("embedding")
+                timings["transcription"] = transcription_ms
+                timings.update(turn_timings)
+                warnings.extend(turn_warnings)
+                models.update({"asr": {"id": asr_model_id}, "embedding": embedding_model_metadata()})
+                result = {
+                    "transcript": {"text": transcript_text, "language": language_decision.language},
+                    "embedding": None if vector is None else {"vector": vector},
+                    "speaker_turns": wire_turns,
+                }
             elif mode == "transcript_embedding":
                 transcript_text, transcription_ms, _, asr_model_id, language_decision = await _transcribe_audio(
                     http_request, audio, parsed.get("language")

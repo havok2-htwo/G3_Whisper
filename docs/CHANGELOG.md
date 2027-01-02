@@ -12,6 +12,13 @@ Dieses Dokument wird bewusst knapp gehalten und bei kuenftigen Arbeiten fortgesc
 
 ## Unreleased
 
+- **Stimmeingabe: wer redet dazwischen (02.01.2027):**
+  - **Neu:** `speaker_turns` auch im Modus `transcript_embedding`. Ein Stueck Stimmeingabe, in dem jemand ohne Pause dazwischenredet, kommt in Teilen mit eigener Stimme und eigenem Text zurueck. Text und Abdruck des ganzen Stuecks bleiben, wie sie sind, auch wenn die Teile scheitern.
+  - Erst grob, dann fein: 1,5-s-Fenster fuer jedes Stueck, 0,75-s-Fenster nur dort, wo die Stimme abweicht (etwa jedes dritte Stueck). Worte werden nur ausgerichtet, wenn mehr als eine Stimme gefunden wurde.
+  - Gemessen an 7,8 Stunden oeffentlicher Aufnahmen: richtiger Name 81,8 -> 95,2 %, dazwischen Geredetes unter dem Namen der Hauptstimme 79 -> 10 %. Zahlen und Vertrag in `docs/API_DOCUMENTATION.md`.
+  - `GET /v2/capabilities` nennt in `speaker_turns.modes`, wo das Feld erlaubt ist. Beim Start wird auch die 0,75-s-Form von ReDimNet2 vorgewaermt.
+  - Neues Modul `backend/genesis_whisper_server_voice_parts.py`. Tests: `tests/test_voice_parts.py`.
+
 - **Laufende Aufnahmen: die Diarisierung waechst mit (01.01.2027):**
   - **Neu:** `request.session` im Modus `diarization`: Ein Client schickt ein laufendes Meeting stueckweise. Jede Antwort ist das normale Ergebnis fuer alles bisher Gehoerte, gerechnet wird nur das Neue. Die Antwort auf das letzte Stueck (`final`) entsteht aus demselben Code und denselben Eingaben wie eine Anfrage ueber die ganze Aufnahme, ein zweiter Lauf entfaellt. Einzelne Woerter koennen abweichen, weil das Sprachmodell seine Abschnitte in anderen Gruppen bekommt (0,0 bis 0,3 % der Woerter). Fertige Dateien laufen unveraendert ohne `session`.
   - Stuecke als WAV, FLAC oder Ogg Opus mit 16 kHz. Opus-Stuecke werden aus einem durchgehenden Encoder geschnitten, mit 400 ms Vorlauf im Pre-Skip; dann gibt es an den Nahtstellen keinen Unterschied (Rezept in `docs/API_DOCUMENTATION.md`).
