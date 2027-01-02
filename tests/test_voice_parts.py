@@ -291,7 +291,7 @@ class VoicePartsEndpointTests(unittest.TestCase):
     _ASK = {"speaker_turns": {"known_speakers": [_known()]}}
 
     def test_text_print_and_parts_come_together(self) -> None:
-        status, payload = self._call(self._ASK)
+        status, payload = self._call({**self._ASK, "language": "de"})
         self.assertEqual((status, payload["status"]), (200, "completed"), payload)
         result = payload["result"]
         self.assertEqual(result["transcript"], {"text": "Guten Morgen. Hallo zusammen.", "language": "de"})
@@ -299,6 +299,10 @@ class VoicePartsEndpointTests(unittest.TestCase):
         self.assertEqual([(t["speaker_ref"], t["text"]) for t in result["speaker_turns"]],
                          [("s1", "Guten Morgen."), ("new:1", "Hallo zusammen.")])
         self.assertIsNone(result["speaker_turns"][1]["vector"])
+        # the text and the print are made from the whole piece and the language asked for, as without the field
+        self.assertEqual(self.transcribe.await_args.args[2], "de")
+        for call in (self.transcribe, self.embed, self.compute):
+            self.assertEqual(len(call.await_args.args[1]), 160000)
         self.assertEqual(self.known[0]["id"], "s1")
         np.testing.assert_allclose(self.whole, _voice(5), atol=1e-6)
         self.assertEqual(payload["models"]["embedding"]["id"], "ReDimNet2-B6")

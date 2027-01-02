@@ -250,28 +250,78 @@ class SileroSingleStreamTests(unittest.TestCase):
 
 class SileroConcurrencyTests(unittest.TestCase):
     def test_concurrent_callers_never_interleave_on_the_shared_model(self) -> None:
-        model = _StatefulSilero()
-        audio = np.zeros(wxc.SILERO_WINDOW * 4, dtype=np.float32)
-        errors: list[BaseException] = []
+        for frames in (4, 32 * (wxc.SILERO_SHORT_STREAMS + 1)):  # a short piece, a long file
+            with self.subTest(frames=frames):
+                model = _StatefulSilero()
+                audio = np.zeros(wxc.SILERO_WINDOW * frames, dtype=np.float32)
+                errors: list[BaseException] = []
 
-        def run() -> None:
-            try:
-                wxc.silero_frame_probs(audio)
-            except BaseException as exc:  # pragma: no cover - surfaced by the assertion below
-                errors.append(exc)
+                def run() -> None:
+                    try:
+                        wxc.silero_frame_probs(audio)
+                    except BaseException as exc:  # pragma: no cover - surfaced by the assertion below
+                        errors.append(exc)
+
+                with (
+                    mock.patch.object(wxc, "_load_silero_model", return_value=model),
+                    mock.patch.object(wxc, "SILERO_STREAM_FRAMES", 32),
+                ):
+                    threads = [threading.Thread(target=run) for _ in range(3)]
+                    for thread in threads:
+                        thread.start()
+                    for thread in threads:
+                        thread.join(timeout=10)
+
+                self.assertEqual(errors, [])
+                self.assertEqual(model.max_active, 1)
+
+    def test_a_short_piece_gets_its_answer_while_a_long_file_is_still_running(self) -> None:
+        inside, go_on = threading.Event(), threading.Event()
+        loaded: list[_StatefulSilero] = []
+
+        class Silero(_StatefulSilero):
+            def eval(self):
+                return self
+
+            def __call__(self, chunk, sample_rate):
+                if len(chunk) > wxc.SILERO_SHORT_STREAMS:
+                    inside.set()
+                    go_on.wait(20)
+                return super().__call__(chunk, sample_rate)
+
+        def load(*args, **kwargs):
+            loaded.append(Silero())
+            return loaded[-1], None
+
+        def start(streams: int) -> threading.Thread:
+            audio = np.zeros(wxc.SILERO_WINDOW * 4 * streams, dtype=np.float32)
+            thread = threading.Thread(target=wxc.silero_frame_probs, args=(audio,), daemon=True)
+            thread.start()
+            return thread
 
         with (
-            mock.patch.object(wxc, "_load_silero_model", return_value=model),
-            mock.patch.object(wxc, "SILERO_STREAM_FRAMES", 32),
+            mock.patch.object(wxc, "_silero_models", {}),
+            mock.patch.object(wxc.torch.hub, "load", side_effect=load),
+            mock.patch.object(wxc, "SILERO_STREAM_FRAMES", 4),
         ):
-            threads = [threading.Thread(target=run) for _ in range(3)]
-            for thread in threads:
-                thread.start()
-            for thread in threads:
-                thread.join(timeout=10)
+            long_file = start(wxc.SILERO_SHORT_STREAMS + 1)
+            try:
+                self.assertTrue(inside.wait(10))
+                for _ in range(2):
+                    piece = start(wxc.SILERO_SHORT_STREAMS)
+                    piece.join(timeout=5)
+                    self.assertFalse(piece.is_alive())
+                self.assertTrue(long_file.is_alive())
+            finally:
+                go_on.set()
+                long_file.join(timeout=10)
+        self.assertEqual(len(loaded), 2)  # one for each, loaded once
 
-        self.assertEqual(errors, [])
-        self.assertEqual(model.max_active, 1)
+    def test_a_piece_of_voice_input_counts_as_short(self) -> None:
+        from backend.genesis_whisper_server_diarization_engine import SPEAKER_TURNS_MAX_AUDIO_S
+
+        stream_s = wxc.SILERO_STREAM_FRAMES * wxc.SILERO_WINDOW / wxc.SAMPLE_RATE
+        self.assertGreaterEqual(wxc.SILERO_SHORT_STREAMS * stream_s, SPEAKER_TURNS_MAX_AUDIO_S)
 
 
 if __name__ == "__main__":

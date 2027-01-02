@@ -70,9 +70,11 @@ VERIFY_TRIM_MIN_S = 1.2
 SENTENCE_GAP_S = 1.5
 
 _silero_lock = threading.Lock()
-# Guards inference, not loading: the model is stateful (see silero_frame_probs).
-_silero_inference_lock = threading.Lock()
-_silero_model: Any | None = None
+# Two instances of the stateful model, each with the lock that guards its inference (see _silero_rows): a pass over a
+# long file takes seconds, and a live section or a piece of voice input (60 s at most) must not wait for its end.
+SILERO_SHORT_STREAMS = 2  # ~66 s
+_silero_models: dict[str, Any] = {}
+_silero_inference_locks = {"short": threading.Lock(), "long": threading.Lock()}
 _mms_lock = threading.Lock()
 _mms_components: dict[str, Any] = {"model": None, "tokenizer": None, "aligner": None, "device": None, "dtype": None}
 # MMS_FA weights on CUDA. FP16 halves the resident model (1.2 GB -> 0.6 GB) and
@@ -98,21 +100,20 @@ def _silero_local_dir() -> Path | None:
 def silero_available_locally() -> bool:
     """Silero is loaded or its hub copy is on disk (no download needed to use it)."""
 
-    return _silero_model is not None or _silero_local_dir() is not None
+    return bool(_silero_models) or _silero_local_dir() is not None
 
 
-def _load_silero_model():
-    global _silero_model
+def _load_silero_model(instance: str):
     with _silero_lock:
-        if _silero_model is not None:
-            return _silero_model
+        if instance in _silero_models:
+            return _silero_models[instance]
         local = _silero_local_dir()
         if local is not None:
             model, _ = torch.hub.load(str(local), "silero_vad", source="local", trust_repo=True)
         else:
             model, _ = torch.hub.load("snakers4/silero-vad", "silero_vad", trust_repo=True)
         model.eval()
-        _silero_model = model
+        _silero_models[instance] = model
         print("[INFO-WXC] Silero VAD geladen.", file=sys.stderr)
         return model
 
@@ -126,7 +127,6 @@ def silero_frame_probs(audio: np.ndarray) -> np.ndarray:
     stream row and reduces the loop to SILERO_STREAM_FRAMES steps total.
     """
 
-    model = _load_silero_model()
     samples = np.ascontiguousarray(np.asarray(audio, dtype=np.float32).reshape(-1))
     n_frames = len(samples) // SILERO_WINDOW
     if n_frames == 0:
@@ -138,15 +138,15 @@ def silero_frame_probs(audio: np.ndarray) -> np.ndarray:
         complete = n_frames // SILERO_STREAM_FRAMES
         rows, new = memo.grid("silero", range(complete))
         first = complete - len(new)  # rows are only ever missing at the end
-        fresh = _silero_streams(model, samples[first * SILERO_STREAM_FRAMES * SILERO_WINDOW :],
+        fresh = _silero_streams(samples[first * SILERO_STREAM_FRAMES * SILERO_WINDOW :],
                                 n_frames - first * SILERO_STREAM_FRAMES)
         whole = fresh[: (complete - first) * SILERO_STREAM_FRAMES].reshape(-1, SILERO_STREAM_FRAMES)
         rows.put(new, whole)
         return np.concatenate([*(part.reshape(-1) for part in rows.get(slice(0, complete))), fresh[whole.size :]])
-    return _silero_streams(model, samples, n_frames)
+    return _silero_streams(samples, n_frames)
 
 
-def _silero_streams(model: Any, samples: np.ndarray, n_frames: int) -> np.ndarray:
+def _silero_streams(samples: np.ndarray, n_frames: int) -> np.ndarray:
     """Probabilities of the first ``n_frames`` frames of ``samples``, cut into streams from its start."""
 
     if n_frames == 0:
@@ -155,10 +155,10 @@ def _silero_streams(model: Any, samples: np.ndarray, n_frames: int) -> np.ndarra
     padded = np.zeros(n_streams * SILERO_STREAM_FRAMES * SILERO_WINDOW, dtype=np.float32)
     padded[: n_frames * SILERO_WINDOW] = samples[: n_frames * SILERO_WINDOW]
     streams = torch.from_numpy(padded).reshape(n_streams, SILERO_STREAM_FRAMES * SILERO_WINDOW)
-    return _silero_rows(model, streams, n_frames if n_streams == 1 else SILERO_STREAM_FRAMES).reshape(-1)[:n_frames]
+    return _silero_rows(streams, n_frames if n_streams == 1 else SILERO_STREAM_FRAMES).reshape(-1)[:n_frames]
 
 
-def _silero_rows(model: Any, streams: torch.Tensor, steps: int) -> np.ndarray:
+def _silero_rows(streams: torch.Tensor, steps: int) -> np.ndarray:
     """Probabilities (rows x SILERO_STREAM_FRAMES) of independent streams, stepped as one batch.
 
     Silero is causal, so one stream (a live section, any clip up to ~33 s) stops at its last real frame
@@ -166,11 +166,13 @@ def _silero_rows(model: Any, streams: torch.Tensor, steps: int) -> np.ndarray:
     """
 
     probs = np.zeros((len(streams), SILERO_STREAM_FRAMES), dtype=np.float32)
-    # The one Silero model carries recurrent state per stream row between calls.
-    # Two long requests run this on different asyncio.to_thread workers, so one
+    instance = "short" if len(streams) <= SILERO_SHORT_STREAMS else "long"
+    model = _load_silero_model(instance)
+    # A Silero instance carries recurrent state per stream row between calls.
+    # Two requests run this on different asyncio.to_thread workers, so one
     # pass at a time: interleaved steps would corrupt each other's state (or
     # fail on a mismatched batch shape).
-    with _silero_inference_lock:
+    with _silero_inference_locks[instance]:
         model.reset_states()
         try:
             with torch.no_grad():
